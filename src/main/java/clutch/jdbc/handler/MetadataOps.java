@@ -878,16 +878,14 @@ final class MetadataOps {
         if (os.useUserTables()) {
             sql = """
                 SELECT ucc.column_name AS fk_column,
-                       ruc.table_name AS pk_table,
-                       ruc.owner AS pk_schema,
+                       rucc.table_name AS pk_table,
+                       rucc.owner AS pk_schema,
                        rucc.column_name AS pk_column,
                        uc.constraint_name AS fk_name
                 FROM user_constraints uc
                 JOIN user_cons_columns ucc ON uc.constraint_name = ucc.constraint_name
-                JOIN all_constraints ruc ON uc.r_constraint_name = ruc.constraint_name
-                                        AND uc.r_owner = ruc.owner
-                JOIN all_cons_columns rucc ON ruc.constraint_name = rucc.constraint_name
-                                          AND ruc.owner = rucc.owner
+                JOIN all_cons_columns rucc ON uc.r_constraint_name = rucc.constraint_name
+                                          AND uc.r_owner = rucc.owner
                                           AND ucc.position = rucc.position
                 WHERE uc.constraint_type = 'R'
                   AND uc.table_name = ?
@@ -896,17 +894,15 @@ final class MetadataOps {
         } else {
             sql = """
                 SELECT acc.column_name AS fk_column,
-                       ruc.table_name AS pk_table,
-                       ruc.owner AS pk_schema,
+                       rucc.table_name AS pk_table,
+                       rucc.owner AS pk_schema,
                        rucc.column_name AS pk_column,
                        ac.constraint_name AS fk_name
                 FROM all_constraints ac
                 JOIN all_cons_columns acc ON ac.constraint_name = acc.constraint_name
                                          AND ac.owner = acc.owner
-                JOIN all_constraints ruc ON ac.r_constraint_name = ruc.constraint_name
-                                        AND ac.r_owner = ruc.owner
-                JOIN all_cons_columns rucc ON ruc.constraint_name = rucc.constraint_name
-                                          AND ruc.owner = rucc.owner
+                JOIN all_cons_columns rucc ON ac.r_constraint_name = rucc.constraint_name
+                                          AND ac.r_owner = rucc.owner
                                           AND acc.position = rucc.position
                 WHERE ac.constraint_type = 'R'
                   AND ac.owner = ?

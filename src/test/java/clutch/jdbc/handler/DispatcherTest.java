@@ -3607,8 +3607,13 @@ class DispatcherTest {
             "table", "orders");
 
         assertTrue(response.ok);
-        assertTrue(oracle.lastSqlNormalized().contains("user_constraints"),
+        String userSql = oracle.lastSqlNormalized();
+        assertTrue(userSql.contains("user_constraints"),
             "should use Oracle fast path (user_constraints)");
+        assertFalse(userSql.contains("all_constraints"),
+            "should join all_cons_columns directly without a redundant all_constraints join");
+        assertTrue(userSql.contains("uc.r_constraint_name = rucc.constraint_name"));
+        assertTrue(userSql.contains("uc.r_owner = rucc.owner"));
         assertEquals(List.of("ORDERS"), oracle.params);
         assertEquals(5, oracle.queryTimeoutSeconds);
         List<Map<?, ?>> fks = resultList(response, "foreign-keys");
@@ -3618,8 +3623,25 @@ class DispatcherTest {
         assertEquals("ZJSY",        fks.get(0).get("pk-schema"));
         assertEquals("ID",          fks.get(0).get("pk-column"));
         assertEquals("FK_CUSTOMER", fks.get(0).get("fk-name"));
-        assertTrue(oracle.lastSqlNormalized().contains("ORDER BY uc.constraint_name, ucc.position"),
+        assertTrue(userSql.contains("ORDER BY uc.constraint_name, ucc.position"),
             "the columns of one key should come together, in key order");
+
+        // Cross-schema lookup should also join all_cons_columns directly on r_constraint_name/r_owner.
+        OracleMetadataRecorder otherSchema = new OracleMetadataRecorder();
+        otherSchema.resultRows = List.of(fkRow);
+        Response crossResponse = dispatchOracle(otherSchema, 7, "get-foreign-keys",
+            "conn-id", 7,
+            "schema", "OTHER_SCHEMA",
+            "table", "orders");
+        assertTrue(crossResponse.ok);
+        String crossSql = otherSchema.lastSqlNormalized();
+        assertTrue(crossSql.contains("FROM all_constraints ac"));
+        assertFalse(crossSql.contains("JOIN all_constraints"),
+            "cross-schema lookup should not join all_constraints twice");
+        assertTrue(crossSql.contains("ac.r_constraint_name = rucc.constraint_name"));
+        assertTrue(crossSql.contains("ac.r_owner = rucc.owner"));
+        assertEquals(List.of("OTHER_SCHEMA", "ORDERS"), otherSchema.params);
+        assertEquals(5, otherSchema.queryTimeoutSeconds);
     }
 
     @Test
