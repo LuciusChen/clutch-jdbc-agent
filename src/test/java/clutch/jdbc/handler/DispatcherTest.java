@@ -11,7 +11,6 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 
 import java.io.InputStream;
-import java.lang.reflect.Proxy;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
@@ -46,6 +45,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.stream.Stream;
 
+import static clutch.jdbc.JdbcTestSupport.proxy;
+import static clutch.jdbc.JdbcTestSupport.oneColumnMetadata;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -135,9 +136,8 @@ class DispatcherTest {
         assertTrue(response.error.contains("reason-61"));
         assertTrue(response.error.contains("ConnectException"));
         assertTrue(response.error.contains("root-61"));
-        Object diagObject = response.getClass().getField("diag").get(response);
-        assertTrue(diagObject instanceof Map<?, ?>);
-        Map<?, ?> diag = (Map<?, ?>) diagObject;
+        assertTrue(response.diag instanceof Map<?, ?>);
+        Map<?, ?> diag = (Map<?, ?>) response.diag;
         assertEquals("connect", diag.get("category"));
         assertEquals("connect", diag.get("op"));
         assertEquals(61, ((Number) diag.get("request-id")).intValue());
@@ -174,7 +174,7 @@ class DispatcherTest {
             "props", Map.of("http_header_COOKIE", "cookie-secret-76", "socket_timeout", "10"));
 
         assertFalse(response.ok);
-        assertNull(response.getClass().getField("debug").get(response));
+        assertNull(response.debug);
     }
 
     @Test
@@ -195,7 +195,7 @@ class DispatcherTest {
 
         assertFalse(response.ok);
         @SuppressWarnings("unchecked")
-        Map<String, Object> debug = (Map<String, Object>) response.getClass().getField("debug").get(response);
+        Map<String, Object> debug = (Map<String, Object>) response.debug;
         assertNotNull(debug);
         assertTrue(debug.get("thread") instanceof String);
         assertFalse(((String) debug.get("thread")).isBlank());
@@ -522,10 +522,7 @@ class DispatcherTest {
     @Test
     void getSchemasUsesMetadataConnection() throws Exception {
         RecordingConnectionManager connMgr = new RecordingConnectionManager();
-        connMgr.connection = (Connection) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{Connection.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        connMgr.connection = proxy(Connection.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "getMetaData" -> throw new AssertionError("primary connection should not serve metadata");
                 case "unwrap" -> null;
                 case "isWrapperFor" -> false;
@@ -790,17 +787,13 @@ class DispatcherTest {
     @Test
     void foregroundRequestsReportSqlServerCatalogAndPoisonOnConnectionFailure() throws Exception {
         Connection okConn = proxyConnection(new RecordingStatementHandler());
-        Statement failingStmt = (Statement) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(), new Class<?>[]{Statement.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        Statement failingStmt = proxy(Statement.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "setQueryTimeout", "close", "unwrap" -> null;
                 case "isWrapperFor" -> false;
                 case "execute" -> throw new SQLException("Session killed by server", "S0001", 50000);
                 default -> throw new UnsupportedOperationException(method.getName());
             });
-        Connection failingConn = (Connection) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(), new Class<?>[]{Connection.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        Connection failingConn = proxy(Connection.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "createStatement" -> failingStmt;
                 case "unwrap" -> null;
                 case "isWrapperFor" -> false;
@@ -863,22 +856,16 @@ class DispatcherTest {
     void describeSourceColumnsDecodesColumnsAndPropagatesSqlServerErrors() throws Exception {
         List<String> boundProjections = new ArrayList<>();
         List<List<Object>> resultRows = new ArrayList<>();
-        Connection metadataConn = (Connection) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(), new Class<?>[]{Connection.class},
-            (_proxy, method, args) -> switch (method.getName()) {
+        Connection metadataConn = proxy(Connection.class, (_proxy, method, args) -> switch (method.getName()) {
                 case "prepareStatement" -> {
                     assertTrue(((String) args[0]).contains("sys.dm_exec_describe_first_result_set(?, NULL, 2)"));
-                    yield (PreparedStatement) Proxy.newProxyInstance(
-                        DispatcherTest.class.getClassLoader(), new Class<?>[]{PreparedStatement.class},
-                        (_ps, psMethod, psArgs) -> switch (psMethod.getName()) {
+                    yield proxy(PreparedStatement.class, (_ps, psMethod, psArgs) -> switch (psMethod.getName()) {
                             case "setNString" -> {
                                 assertEquals(1, psArgs[0]);
                                 boundProjections.add((String) psArgs[1]);
                                 yield null;
                             }
-                            case "executeQuery" -> (ResultSet) Proxy.newProxyInstance(
-                                DispatcherTest.class.getClassLoader(), new Class<?>[]{ResultSet.class},
-                                new java.lang.reflect.InvocationHandler() {
+                            case "executeQuery" -> proxy(ResultSet.class, new java.lang.reflect.InvocationHandler() {
                                     int index = -1;
                                     Object lastValue;
                                     @Override
@@ -933,10 +920,7 @@ class DispatcherTest {
     }
 
     private static Connection connectionWithMetadata(DatabaseMetaData meta) {
-        return (Connection) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{Connection.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        return proxy(Connection.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "getMetaData" -> meta;
                 case "unwrap" -> null;
                 case "isWrapperFor" -> false;
@@ -946,10 +930,7 @@ class DispatcherTest {
 
     /** A metadata connection whose getIndexInfo answers with no rows. */
     private static Connection connectionWithEmptyIndexInfo() {
-        DatabaseMetaData meta = (DatabaseMetaData) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{DatabaseMetaData.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        DatabaseMetaData meta = proxy(DatabaseMetaData.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "getIndexInfo" -> resultSet(
                     List.of("TYPE", "INDEX_NAME", "TABLE_NAME", "NON_UNIQUE"), List.of());
                 case "getDatabaseProductName" -> "Test";
@@ -1062,10 +1043,7 @@ class DispatcherTest {
 
     /** A connection whose metadata getTables runs BEFORE and then throws FAILURE. */
     private static Connection connectionFailingOnGetTables(Runnable before, SQLException failure) {
-        DatabaseMetaData meta = (DatabaseMetaData) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{DatabaseMetaData.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        DatabaseMetaData meta = proxy(DatabaseMetaData.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "getTables" -> {
                     before.run();
                     throw failure;
@@ -1081,10 +1059,7 @@ class DispatcherTest {
     /** A connection whose metadata getTables blocks until released, then returns no rows. */
     private static Connection connectionBlockingOnGetTables(
             CountDownLatch started, CountDownLatch release) {
-        DatabaseMetaData meta = (DatabaseMetaData) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{DatabaseMetaData.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        DatabaseMetaData meta = proxy(DatabaseMetaData.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "getTables" -> {
                     started.countDown();
                     assertTrue(release.await(2, TimeUnit.SECONDS));
@@ -1168,20 +1143,14 @@ class DispatcherTest {
         connMgr.metadataConnection = blockingMetadataConnectionWithSchemas(
             List.of("APP"), metadataStarted, releaseMetadata);
         CountDownLatch cursorAdvanced = new CountDownLatch(1);
-        Statement stmt = (Statement) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{Statement.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        Statement stmt = proxy(Statement.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "close" -> null;
                 case "unwrap" -> null;
                 case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
         ResultSetMetaData resultMeta = oneColumnMetadata("name", "VARCHAR");
-        ResultSet rs = (ResultSet) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{ResultSet.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        ResultSet rs = proxy(ResultSet.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "getMetaData" -> resultMeta;
                 case "next" -> {
                     cursorAdvanced.countDown();
@@ -1225,9 +1194,7 @@ class DispatcherTest {
         CountDownLatch releaseMetadataFetch = new CountDownLatch(1);
         AtomicInteger foregroundCancelCalls = new AtomicInteger();
         AtomicInteger metadataCancelCalls = new AtomicInteger();
-        Statement foregroundStmt = (Statement) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(), new Class<?>[]{Statement.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        Statement foregroundStmt = proxy(Statement.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "setQueryTimeout" -> null;
                 case "execute" -> {
                     executeStarted.countDown();
@@ -1244,17 +1211,13 @@ class DispatcherTest {
                 case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
-        connMgr.connection = (Connection) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(), new Class<?>[]{Connection.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        connMgr.connection = proxy(Connection.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "createStatement" -> foregroundStmt;
                 case "unwrap" -> null;
                 case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
-        Statement metadataStmt = (Statement) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(), new Class<?>[]{Statement.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        Statement metadataStmt = proxy(Statement.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "cancel" -> {
                     metadataCancelCalls.incrementAndGet();
                     yield null;
@@ -1265,9 +1228,7 @@ class DispatcherTest {
                 default -> throw new UnsupportedOperationException(method.getName());
             });
         ResultSetMetaData meta = oneColumnMetadata("name", "VARCHAR");
-        ResultSet metadataRs = (ResultSet) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(), new Class<?>[]{ResultSet.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        ResultSet metadataRs = proxy(ResultSet.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "getMetaData" -> meta;
                 case "next" -> {
                     metadataFetchStarted.countDown();
@@ -1327,9 +1288,7 @@ class DispatcherTest {
                 metadataConnectionWithSchemas(List.of("RECOVERED" + i)));
             CountDownLatch cursorCloseStarted = new CountDownLatch(1);
             CountDownLatch releaseCursorClose = new CountDownLatch(1);
-            Statement stmt = (Statement) Proxy.newProxyInstance(
-                DispatcherTest.class.getClassLoader(), new Class<?>[]{Statement.class},
-                (_proxy, method, _args) -> switch (method.getName()) {
+            Statement stmt = proxy(Statement.class, (_proxy, method, _args) -> switch (method.getName()) {
                     case "close" -> null;
                     case "unwrap" -> null;
                     case "isWrapperFor" -> false;
@@ -1337,9 +1296,7 @@ class DispatcherTest {
                 });
             ResultSetMetaData meta = oneColumnMetadata("name", "VARCHAR");
             SQLException failure = failures.get(i);
-            ResultSet rs = (ResultSet) Proxy.newProxyInstance(
-                DispatcherTest.class.getClassLoader(), new Class<?>[]{ResultSet.class},
-                (_proxy, method, _args) -> switch (method.getName()) {
+            ResultSet rs = proxy(ResultSet.class, (_proxy, method, _args) -> switch (method.getName()) {
                     case "getMetaData" -> meta;
                     case "next" -> throw failure;
                     case "close" -> {
@@ -1395,18 +1352,14 @@ class DispatcherTest {
     void wrappedFatalCursorFetchPreservesConnectionIdAndLane() throws Exception {
         for (boolean metadata : List.of(false, true)) {
             RecordingConnectionManager connMgr = new RecordingConnectionManager();
-            Statement stmt = (Statement) Proxy.newProxyInstance(
-                DispatcherTest.class.getClassLoader(), new Class<?>[]{Statement.class},
-                (_proxy, method, _args) -> switch (method.getName()) {
+            Statement stmt = proxy(Statement.class, (_proxy, method, _args) -> switch (method.getName()) {
                     case "close" -> null;
                     case "unwrap" -> null;
                     case "isWrapperFor" -> false;
                     default -> throw new UnsupportedOperationException(method.getName());
                 });
             ResultSetMetaData meta = oneColumnMetadata("id", "INTEGER");
-            ResultSet rs = (ResultSet) Proxy.newProxyInstance(
-                DispatcherTest.class.getClassLoader(), new Class<?>[]{ResultSet.class},
-                (_proxy, method, _args) -> switch (method.getName()) {
+            ResultSet rs = proxy(ResultSet.class, (_proxy, method, _args) -> switch (method.getName()) {
                     case "getMetaData" -> meta;
                     case "next" -> throw new RuntimeException(
                         "wrapped fetch failure",
@@ -1533,19 +1486,8 @@ class DispatcherTest {
 
     /** A one-column cursor whose next row fails with {@code failure}, or which is empty. */
     private static ResultSet cursorResult(SQLException failure) {
-        ResultSetMetaData meta = (ResultSetMetaData) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{ResultSetMetaData.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
-                case "getColumnCount" -> 1;
-                case "getColumnLabel", "getColumnName" -> "NAME";
-                case "getColumnTypeName" -> "VARCHAR";
-                default -> throw new UnsupportedOperationException(method.getName());
-            });
-        return (ResultSet) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{ResultSet.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        ResultSetMetaData meta = oneColumnMetadata("NAME", "VARCHAR");
+        return proxy(ResultSet.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "getMetaData" -> meta;
                 case "next" -> {
                     if (failure != null) {
@@ -1561,10 +1503,7 @@ class DispatcherTest {
     }
 
     private static Statement closeCountingStatement(AtomicInteger closes) {
-        return (Statement) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{Statement.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        return proxy(Statement.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "close" -> {
                     closes.incrementAndGet();
                     yield null;
@@ -1586,9 +1525,8 @@ class DispatcherTest {
             "schema", token);
 
         assertFalse(response.ok);
-        Object diagObject = response.getClass().getField("diag").get(response);
-        assertTrue(diagObject instanceof Map<?, ?>);
-        Map<?, ?> diag = (Map<?, ?>) diagObject;
+        assertTrue(response.diag instanceof Map<?, ?>);
+        Map<?, ?> diag = (Map<?, ?>) response.diag;
         assertEquals("metadata", diag.get("category"));
         assertEquals("set-current-schema", diag.get("op"));
         assertEquals(13, ((Number) diag.get("request-id")).intValue());
@@ -1800,10 +1738,7 @@ class DispatcherTest {
     void executeClosesStatementWhenResultSetFails() throws Exception {
         RecordingConnectionManager connMgr = new RecordingConnectionManager();
         boolean[] closed = {false};
-        Statement failingStmt = (Statement) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{Statement.class},
-            (_proxy, method, args) -> switch (method.getName()) {
+        Statement failingStmt = proxy(Statement.class, (_proxy, method, args) -> switch (method.getName()) {
                 case "setQueryTimeout" -> null;
                 case "execute"         -> true;  // pretend it's a SELECT
                 case "getWarnings" -> null;
@@ -1813,10 +1748,7 @@ class DispatcherTest {
                 case "isWrapperFor"    -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
-        connMgr.connection = (Connection) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{Connection.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        connMgr.connection = proxy(Connection.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "isValid"         -> true;
                 case "createStatement" -> failingStmt;
                 case "unwrap"          -> null;
@@ -1835,10 +1767,7 @@ class DispatcherTest {
     void executeConnectionFailurePoisonsWithoutPreflightLivenessRoundTrip() throws Exception {
         RecordingConnectionManager connMgr = new RecordingConnectionManager();
         boolean[] isValidCalled = {false};
-        connMgr.connection = (Connection) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{Connection.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        connMgr.connection = proxy(Connection.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "isValid" -> {
                     isValidCalled[0] = true;
                     yield true;
@@ -1861,9 +1790,7 @@ class DispatcherTest {
         assertTrue(connMgr.disconnected, "SQLState 08 must poison the logical connection");
 
         RecordingConnectionManager stateConnMgr = new RecordingConnectionManager();
-        stateConnMgr.connection = (Connection) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(), new Class<?>[]{Connection.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        stateConnMgr.connection = proxy(Connection.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "createStatement" -> throw new SQLException(
                     "transport disconnected", "08000");
                 case "unwrap" -> null;
@@ -1880,9 +1807,7 @@ class DispatcherTest {
         wrapper.setNextException(new SQLException(
             "ORA-12592: TNS:bad packet", "66000", 12592));
         RecordingConnectionManager oracleConnMgr = new RecordingConnectionManager();
-        oracleConnMgr.connection = (Connection) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(), new Class<?>[]{Connection.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        oracleConnMgr.connection = proxy(Connection.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "createStatement" -> throw wrapper;
                 case "unwrap" -> null;
                 case "isWrapperFor" -> false;
@@ -1903,9 +1828,7 @@ class DispatcherTest {
         connMgr.primaryValidationResult = false;
         connMgr.primaryValidationFailure = validationFailure;
         boolean[] statementCreated = {false};
-        connMgr.connection = (Connection) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(), new Class<?>[]{Connection.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        connMgr.connection = proxy(Connection.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "createStatement", "prepareStatement" -> {
                     statementCreated[0] = true;
                     throw new SQLException("statement must not be created during failed preflight");
@@ -1944,9 +1867,7 @@ class DispatcherTest {
     void postPreflightStatementFailureIsNeverMarkedNotStarted(String op) throws Exception {
         RecordingConnectionManager connMgr = new RecordingConnectionManager();
         connMgr.primaryValidationResult = true;
-        connMgr.connection = (Connection) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(), new Class<?>[]{Connection.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        connMgr.connection = proxy(Connection.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "createStatement", "prepareStatement" ->
                     throw new java.sql.SQLRecoverableException(
                         "transport lost after preflight", "08000");
@@ -1980,9 +1901,7 @@ class DispatcherTest {
     @Test
     void executeParamsValidatesValuesBeforeIdlePreflightOrPrepare() throws Exception {
         RecordingConnectionManager connMgr = new RecordingConnectionManager();
-        connMgr.connection = (Connection) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(), new Class<?>[]{Connection.class},
-            (_proxy, method, _args) -> {
+        connMgr.connection = proxy(Connection.class, (_proxy, method, _args) -> {
                 throw new AssertionError("invalid values must not access JDBC: " + method.getName());
             });
         Dispatcher dispatcher = new Dispatcher(connMgr, new CursorManager());
@@ -2015,10 +1934,7 @@ class DispatcherTest {
         List<Object> objectValues = new ArrayList<>();
         List<String> emptyBlobLifecycle =
             Collections.synchronizedList(new ArrayList<>());
-        Blob emptyBlob = (Blob) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{Blob.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        Blob emptyBlob = proxy(Blob.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "length" -> 0L;
                 case "free" -> {
                     emptyBlobLifecycle.add("freeBlob");
@@ -2026,10 +1942,7 @@ class DispatcherTest {
                 }
                 default -> throw new UnsupportedOperationException(method.getName());
             });
-        PreparedStatement statement = (PreparedStatement) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{PreparedStatement.class},
-            (_proxy, method, args) -> switch (method.getName()) {
+        PreparedStatement statement = proxy(PreparedStatement.class, (_proxy, method, args) -> switch (method.getName()) {
                 case "setBinaryStream" -> {
                     setters.add("setBinaryStream:" + args[0]);
                     byte[] bytes = ((InputStream) args[1]).readAllBytes();
@@ -2075,10 +1988,7 @@ class DispatcherTest {
                 case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
-        connMgr.connection = (Connection) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{Connection.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        connMgr.connection = proxy(Connection.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "prepareStatement" -> statement;
                 case "createBlob" -> {
                     emptyBlobLifecycle.add("createBlob");
@@ -2144,20 +2054,14 @@ class DispatcherTest {
         RecordingConnectionManager connMgr = new RecordingConnectionManager();
         AtomicInteger freeCalls = new AtomicInteger();
         AtomicInteger closeCalls = new AtomicInteger();
-        Blob emptyBlob = (Blob) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{Blob.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        Blob emptyBlob = proxy(Blob.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "free" -> {
                     freeCalls.incrementAndGet();
                     yield null;
                 }
                 default -> throw new UnsupportedOperationException(method.getName());
             });
-        PreparedStatement statement = (PreparedStatement) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{PreparedStatement.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        PreparedStatement statement = proxy(PreparedStatement.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "setBlob", "setQueryTimeout" -> null;
                 case "execute" -> throw new SQLException("empty BLOB write failed");
                 case "close" -> {
@@ -2168,10 +2072,7 @@ class DispatcherTest {
                 case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
-        connMgr.connection = (Connection) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{Connection.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        connMgr.connection = proxy(Connection.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "prepareStatement" -> statement;
                 case "createBlob" -> emptyBlob;
                 case "unwrap" -> null;
@@ -2203,10 +2104,7 @@ class DispatcherTest {
         CountDownLatch blobFreed = new CountDownLatch(1);
         AtomicBoolean executeRunning = new AtomicBoolean(false);
         AtomicBoolean freedWhileExecuting = new AtomicBoolean(false);
-        Blob emptyBlob = (Blob) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{Blob.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        Blob emptyBlob = proxy(Blob.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "free" -> {
                     freedWhileExecuting.set(executeRunning.get());
                     blobFreed.countDown();
@@ -2214,10 +2112,7 @@ class DispatcherTest {
                 }
                 default -> throw new UnsupportedOperationException(method.getName());
             });
-        PreparedStatement statement = (PreparedStatement) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{PreparedStatement.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        PreparedStatement statement = proxy(PreparedStatement.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "setBlob", "setQueryTimeout", "cancel", "close" -> null;
                 case "execute" -> {
                     executeRunning.set(true);
@@ -2238,10 +2133,7 @@ class DispatcherTest {
                 case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
-        connMgr.connection = (Connection) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{Connection.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        connMgr.connection = proxy(Connection.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "prepareStatement" -> statement;
                 case "createBlob" -> emptyBlob;
                 case "unwrap" -> null;
@@ -2303,10 +2195,7 @@ class DispatcherTest {
                 "execute-params: binary parameter requires jdbc-type"));
         for (Map.Entry<Map<String, Object>, String> invalidCase : invalidCases) {
             RecordingConnectionManager connMgr = new RecordingConnectionManager();
-            connMgr.connection = (Connection) Proxy.newProxyInstance(
-                DispatcherTest.class.getClassLoader(),
-                new Class<?>[]{Connection.class},
-                (_proxy, method, _args) -> {
+            connMgr.connection = proxy(Connection.class, (_proxy, method, _args) -> {
                     throw new AssertionError(
                         "invalid binary envelope must not access JDBC: " + method.getName());
                 });
@@ -2341,9 +2230,7 @@ class DispatcherTest {
     @Test
     void invalidatedConnectionStaysMarkedWithoutLeakingRequestState() throws Exception {
         RecordingConnectionManager connMgr = new RecordingConnectionManager();
-        connMgr.connection = (Connection) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(), new Class<?>[]{Connection.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        connMgr.connection = proxy(Connection.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "createStatement" -> throw new java.sql.SQLRecoverableException(
                     "primary connection lost", "08000", 17410);
                 case "unwrap" -> null;
@@ -2376,10 +2263,7 @@ class DispatcherTest {
         RecordingConnectionManager connMgr = new RecordingConnectionManager();
         boolean[] cancelled = {false};
         boolean[] closed    = {false};
-        Statement blockingStmt = (Statement) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{Statement.class},
-            (_proxy, method, args) -> switch (method.getName()) {
+        Statement blockingStmt = proxy(Statement.class, (_proxy, method, args) -> switch (method.getName()) {
                 case "setQueryTimeout" -> null;
                 case "execute" -> {
                     try { Thread.sleep(Long.MAX_VALUE); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
@@ -2391,10 +2275,7 @@ class DispatcherTest {
                 case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
-        connMgr.connection = (Connection) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{Connection.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        connMgr.connection = proxy(Connection.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "isValid"         -> true;
                 case "createStatement" -> blockingStmt;
                 case "unwrap"          -> null;
@@ -2423,10 +2304,7 @@ class DispatcherTest {
         RecordingConnectionManager connMgr = new RecordingConnectionManager();
         CountDownLatch executeStarted = new CountDownLatch(1);
         CountDownLatch releaseDriver = new CountDownLatch(1);
-        Statement blockingStmt = (Statement) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{Statement.class},
-            (_proxy, method, args) -> switch (method.getName()) {
+        Statement blockingStmt = proxy(Statement.class, (_proxy, method, args) -> switch (method.getName()) {
                 case "setQueryTimeout" -> null;
                 case "execute" -> {
                     executeStarted.countDown();
@@ -2446,10 +2324,7 @@ class DispatcherTest {
                 case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
-        connMgr.connection = (Connection) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{Connection.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        connMgr.connection = proxy(Connection.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "createStatement" -> blockingStmt;
                 case "unwrap" -> null;
                 case "isWrapperFor" -> false;
@@ -2485,10 +2360,7 @@ class DispatcherTest {
     void executeUsesDefaultTimeoutWhenNoneSpecified() throws Exception {
         RecordingConnectionManager connMgr = new RecordingConnectionManager();
         int[] capturedTimeout = {-1};
-        Statement timedStmt = (Statement) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{Statement.class},
-            (_proxy, method, args) -> switch (method.getName()) {
+        Statement timedStmt = proxy(Statement.class, (_proxy, method, args) -> switch (method.getName()) {
                 case "setQueryTimeout" -> { capturedTimeout[0] = (Integer) args[0]; yield null; }
                 case "execute"         -> false;   // DML
                 case "getWarnings" -> null;
@@ -2498,10 +2370,7 @@ class DispatcherTest {
                 case "isWrapperFor"    -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
-        connMgr.connection = (Connection) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{Connection.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        connMgr.connection = proxy(Connection.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "isValid"         -> true;
                 case "createStatement" -> timedStmt;
                 case "unwrap"          -> null;
@@ -2527,10 +2396,7 @@ class DispatcherTest {
         CountDownLatch cancelCalled = new CountDownLatch(1);
         List<String> executedSql = new ArrayList<>();
 
-        Statement blockingStmt = (Statement) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{Statement.class},
-            (_proxy, method, args) -> switch (method.getName()) {
+        Statement blockingStmt = proxy(Statement.class, (_proxy, method, args) -> switch (method.getName()) {
                 case "setQueryTimeout" -> null;
                 case "execute" -> {
                     executedSql.add((String) args[0]);
@@ -2554,10 +2420,7 @@ class DispatcherTest {
         followupStmt.updateCount = 1;
         Statement[] statements = {blockingStmt, followupStmt.proxy()};
         int[] nextStatement = {0};
-        connMgr.connection = (Connection) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{Connection.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        connMgr.connection = proxy(Connection.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "isValid" -> true;
                 case "createStatement" -> statements[nextStatement[0]++];
                 case "unwrap" -> null;
@@ -2608,9 +2471,7 @@ class DispatcherTest {
             CountDownLatch releaseWorker = new CountDownLatch(1);
             SQLException fatal = new java.sql.SQLRecoverableException(
                 "connection lost during cancellation", "08000", 17410);
-            Statement stmt = (Statement) Proxy.newProxyInstance(
-                DispatcherTest.class.getClassLoader(), new Class<?>[]{Statement.class},
-                (_proxy, method, _args) -> switch (method.getName()) {
+            Statement stmt = proxy(Statement.class, (_proxy, method, _args) -> switch (method.getName()) {
                     case "setQueryTimeout" -> null;
                     case "execute" -> {
                         executeStarted.countDown();
@@ -2631,9 +2492,7 @@ class DispatcherTest {
                     case "isWrapperFor" -> false;
                     default -> throw new UnsupportedOperationException(method.getName());
                 });
-            connMgr.connection = (Connection) Proxy.newProxyInstance(
-                DispatcherTest.class.getClassLoader(), new Class<?>[]{Connection.class},
-                (_proxy, method, _args) -> switch (method.getName()) {
+            connMgr.connection = proxy(Connection.class, (_proxy, method, _args) -> switch (method.getName()) {
                     case "createStatement" -> stmt;
                     case "unwrap" -> null;
                     case "isWrapperFor" -> false;
@@ -2677,10 +2536,7 @@ class DispatcherTest {
         CountDownLatch fetchStarted = new CountDownLatch(1);
         CountDownLatch cancelCalled = new CountDownLatch(1);
 
-        Statement blockingStmt = (Statement) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{Statement.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        Statement blockingStmt = proxy(Statement.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "cancel" -> {
                     cancelCalled.countDown();
                     yield null;
@@ -2693,10 +2549,7 @@ class DispatcherTest {
 
         ResultSetMetaData meta = oneColumnMetadata("id", "INTEGER");
 
-        ResultSet blockingRs = (ResultSet) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{ResultSet.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        ResultSet blockingRs = proxy(ResultSet.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "getMetaData" -> meta;
                 case "next" -> {
                     fetchStarted.countDown();
@@ -2713,10 +2566,7 @@ class DispatcherTest {
 
         RecordingStatementHandler followupStmt = new RecordingStatementHandler();
         followupStmt.updateCount = 1;
-        connMgr.connection = (Connection) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{Connection.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        connMgr.connection = proxy(Connection.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "isValid" -> true;
                 case "createStatement" -> followupStmt.proxy();
                 case "unwrap" -> null;
@@ -2765,10 +2615,7 @@ class DispatcherTest {
         boolean[] statementClosed = {false};
         boolean[] resultSetClosed = {false};
 
-        Statement blockingStmt = (Statement) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{Statement.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        Statement blockingStmt = proxy(Statement.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "cancel" -> {
                     cancelled[0] = true;
                     yield null;
@@ -2784,10 +2631,7 @@ class DispatcherTest {
 
         ResultSetMetaData meta = oneColumnMetadata("id", "INTEGER");
 
-        ResultSet blockingRs = (ResultSet) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{ResultSet.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        ResultSet blockingRs = proxy(ResultSet.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "getMetaData" -> meta;
                 case "next" -> {
                     try {
@@ -2808,10 +2652,7 @@ class DispatcherTest {
 
         RecordingStatementHandler followupStmt = new RecordingStatementHandler();
         followupStmt.updateCount = 1;
-        connMgr.connection = (Connection) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{Connection.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        connMgr.connection = proxy(Connection.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "isValid" -> true;
                 case "createStatement" -> followupStmt.proxy();
                 case "unwrap" -> null;
@@ -2864,20 +2705,14 @@ class DispatcherTest {
         RecordingConnectionManager connMgr = new RecordingConnectionManager();
         CountDownLatch fetchStarted = new CountDownLatch(1);
         CountDownLatch releaseDriver = new CountDownLatch(1);
-        Statement stmt = (Statement) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{Statement.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        Statement stmt = proxy(Statement.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "cancel", "close" -> null;
                 case "unwrap" -> null;
                 case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
         ResultSetMetaData meta = oneColumnMetadata("id", "INTEGER");
-        ResultSet rs = (ResultSet) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{ResultSet.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        ResultSet rs = proxy(ResultSet.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "getMetaData" -> meta;
                 case "next" -> {
                     fetchStarted.countDown();
@@ -2931,18 +2766,14 @@ class DispatcherTest {
             metadataConnectionWithSchemas(List.of("RECOVERED")));
         CountDownLatch fetchStarted = new CountDownLatch(1);
         CountDownLatch releaseDriver = new CountDownLatch(1);
-        Statement stmt = (Statement) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(), new Class<?>[]{Statement.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        Statement stmt = proxy(Statement.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "cancel", "close" -> null;
                 case "unwrap" -> null;
                 case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
         ResultSetMetaData meta = oneColumnMetadata("name", "VARCHAR");
-        ResultSet rs = (ResultSet) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(), new Class<?>[]{ResultSet.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        ResultSet rs = proxy(ResultSet.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "getMetaData" -> meta;
                 case "next" -> {
                     fetchStarted.countDown();
@@ -3004,10 +2835,7 @@ class DispatcherTest {
 
         ResultSetMetaData meta = oneColumnMetadata("id", "INTEGER");
 
-        ResultSet blockingRs = (ResultSet) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{ResultSet.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        ResultSet blockingRs = proxy(ResultSet.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "getMetaData" -> meta;
                 case "setFetchSize" -> null;
                 case "next" -> {
@@ -3028,10 +2856,7 @@ class DispatcherTest {
             });
 
         Statement[] createdStatement = new Statement[1];
-        Statement queryStmt = (Statement) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{Statement.class},
-            (_proxy, method, args) -> switch (method.getName()) {
+        Statement queryStmt = proxy(Statement.class, (_proxy, method, args) -> switch (method.getName()) {
                 case "setQueryTimeout" -> null;
                 case "execute" -> true;
                 case "getWarnings" -> null;
@@ -3052,10 +2877,7 @@ class DispatcherTest {
 
         RecordingStatementHandler followupStmt = new RecordingStatementHandler();
         followupStmt.updateCount = 1;
-        connMgr.connection = (Connection) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{Connection.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        connMgr.connection = proxy(Connection.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "isValid" -> true;
                 case "createStatement" -> {
                     Statement next = createdStatement[0];
@@ -3698,18 +3520,12 @@ class DispatcherTest {
     @Test
     void oracleObjectDdlFreesTemporaryClob() throws Exception {
         int[] freed = {0};
-        java.sql.Clob clob = (java.sql.Clob) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{java.sql.Clob.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        java.sql.Clob clob = proxy(java.sql.Clob.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "getCharacterStream" -> new java.io.StringReader("CREATE VIEW v AS SELECT 1 FROM DUAL");
                 case "free" -> { freed[0]++; yield null; }
                 default -> throw new UnsupportedOperationException(method.getName());
             });
-        ResultSet rs = (ResultSet) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{ResultSet.class},
-            new java.lang.reflect.InvocationHandler() {
+        ResultSet rs = proxy(ResultSet.class, new java.lang.reflect.InvocationHandler() {
                 boolean read;
                 @Override
                 public Object invoke(Object _proxy, java.lang.reflect.Method method, Object[] _args) {
@@ -3721,26 +3537,17 @@ class DispatcherTest {
                     };
                 }
             });
-        PreparedStatement ps = (PreparedStatement) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{PreparedStatement.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        PreparedStatement ps = proxy(PreparedStatement.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "setQueryTimeout", "setFetchSize", "setString", "close" -> null;
                 case "executeQuery" -> rs;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
-        DatabaseMetaData meta = (DatabaseMetaData) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{DatabaseMetaData.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        DatabaseMetaData meta = proxy(DatabaseMetaData.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "getDatabaseProductName" -> "Oracle";
                 case "getUserName" -> "APP";
                 default -> throw new UnsupportedOperationException(method.getName());
             });
-        Connection conn = (Connection) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{Connection.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        Connection conn = proxy(Connection.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "getMetaData" -> meta;
                 case "prepareStatement" -> ps;
                 default -> throw new UnsupportedOperationException(method.getName());
@@ -3758,10 +3565,7 @@ class DispatcherTest {
 
     @Test
     void jdbcPrimaryKeysAreSortedByKeySeqNotColumnName() throws Exception {
-        DatabaseMetaData meta = (DatabaseMetaData) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{DatabaseMetaData.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        DatabaseMetaData meta = proxy(DatabaseMetaData.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "getDatabaseProductName" -> "PostgreSQL";
                 case "getPrimaryKeys" -> resultSet(
                     List.of("TABLE_CAT", "TABLE_SCHEM", "COLUMN_NAME", "KEY_SEQ"),
@@ -3784,10 +3588,7 @@ class DispatcherTest {
 
     @Test
     void jdbcIndexesAndProceduresPreserveRowSchemaAndFilterByCatalog() throws Exception {
-        DatabaseMetaData meta = (DatabaseMetaData) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{DatabaseMetaData.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        DatabaseMetaData meta = proxy(DatabaseMetaData.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "getDatabaseProductName" -> "PostgreSQL";
                 case "getIndexInfo" -> resultSet(
                     List.of("TABLE_CAT", "TABLE_SCHEM", "TYPE", "INDEX_NAME", "TABLE_NAME", "NON_UNIQUE"),
@@ -3824,10 +3625,7 @@ class DispatcherTest {
 
     @Test
     void sqliteCatalogFilterMatchesMainAndRejectsUnknownCatalog() throws Exception {
-        DatabaseMetaData meta = (DatabaseMetaData) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{DatabaseMetaData.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        DatabaseMetaData meta = proxy(DatabaseMetaData.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "getDatabaseProductName" -> "SQLite";
                 case "getIndexInfo" -> resultSet(
                     List.of("TABLE_CAT", "TABLE_SCHEM", "TYPE", "INDEX_NAME", "TABLE_NAME",
@@ -4185,8 +3983,8 @@ class DispatcherTest {
     }
 
     @SuppressWarnings("unchecked")
-    private static Map<String, Object> diagMap(Response response) throws Exception {
-        return (Map<String, Object>) response.getClass().getField("diag").get(response);
+    private static Map<String, Object> diagMap(Response response) {
+        return (Map<String, Object>) response.diag;
     }
 
     @SuppressWarnings("unchecked")
@@ -4194,24 +3992,8 @@ class DispatcherTest {
         return (List<T>) resultMap(response).get(key);
     }
 
-    private static ResultSetMetaData oneColumnMetadata(String name, String type) {
-        return (ResultSetMetaData) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(), new Class<?>[]{ResultSetMetaData.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
-                case "getColumnCount" -> 1;
-                case "getColumnLabel" -> name;
-                case "getColumnTypeName" -> type;
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
-                default -> throw new UnsupportedOperationException(method.getName());
-            });
-    }
-
     private static Connection connectionWithNoArgCall(String methodName, Runnable callback) {
-        return (Connection) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{Connection.class},
-            (_proxy, method, _args) -> {
+        return proxy(Connection.class, (_proxy, method, _args) -> {
                 if (method.getName().equals(methodName)) {
                     callback.run();
                     return null;
@@ -4227,10 +4009,7 @@ class DispatcherTest {
     }
 
     private static Connection connectionWithBooleanCall(String methodName, Consumer<Boolean> callback) {
-        return (Connection) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{Connection.class},
-            (_proxy, method, args) -> {
+        return proxy(Connection.class, (_proxy, method, args) -> {
                 if (method.getName().equals(methodName)) {
                     callback.accept((Boolean) args[0]);
                     return null;
@@ -4246,10 +4025,7 @@ class DispatcherTest {
     }
 
     private static Connection proxyConnection(RecordingStatementHandler stmt) {
-        return (Connection) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{Connection.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        return proxy(Connection.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "isValid"         -> true;
                 case "createStatement" -> stmt.proxy();
                 case "getMetaData" -> new OracleMetadataRecorder().connection().getMetaData();
@@ -4260,10 +4036,7 @@ class DispatcherTest {
     }
 
     private static Connection metadataConnectionWithSchemas(List<String> schemas) {
-        DatabaseMetaData meta = (DatabaseMetaData) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{DatabaseMetaData.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        DatabaseMetaData meta = proxy(DatabaseMetaData.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "getSchemas" -> resultSet(List.of("TABLE_SCHEM"), schemas.stream()
                     .map(schema -> List.<Object>of(schema))
                     .toList());
@@ -4279,10 +4052,7 @@ class DispatcherTest {
         Connection delegate = failure == null
             ? metadataConnectionWithSchemas(List.of(schema))
             : null;
-        return (Connection) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{Connection.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        return proxy(Connection.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "getMetaData" -> {
                     calls.incrementAndGet();
                     if (failure != null) {
@@ -4298,10 +4068,7 @@ class DispatcherTest {
 
     private static Connection blockingMetadataConnectionWithSchemas(
             List<String> schemas, CountDownLatch started, CountDownLatch release) {
-        DatabaseMetaData meta = (DatabaseMetaData) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{DatabaseMetaData.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        DatabaseMetaData meta = proxy(DatabaseMetaData.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "getSchemas" -> {
                     started.countDown();
                     assertTrue(release.await(2, TimeUnit.SECONDS));
@@ -4320,10 +4087,7 @@ class DispatcherTest {
             CountDownLatch firstStarted, CountDownLatch releaseFirst,
             CountDownLatch secondStarted) {
         AtomicInteger calls = new AtomicInteger();
-        DatabaseMetaData meta = (DatabaseMetaData) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{DatabaseMetaData.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        DatabaseMetaData meta = proxy(DatabaseMetaData.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "getSchemas" -> {
                     int call = calls.incrementAndGet();
                     if (call == 1) {
@@ -4342,19 +4106,13 @@ class DispatcherTest {
     }
 
     private static Connection oracleSchemaConnection(List<String> executedSql) {
-        DatabaseMetaData meta = (DatabaseMetaData) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{DatabaseMetaData.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        DatabaseMetaData meta = proxy(DatabaseMetaData.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "getDatabaseProductName" -> "Oracle";
                 case "unwrap" -> null;
                 case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
-        Statement stmt = (Statement) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{Statement.class},
-            (_proxy, method, args) -> switch (method.getName()) {
+        Statement stmt = proxy(Statement.class, (_proxy, method, args) -> switch (method.getName()) {
                 case "execute" -> {
                     executedSql.add((String) args[0]);
                     yield true;
@@ -4364,10 +4122,7 @@ class DispatcherTest {
                 case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
-        return (Connection) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{Connection.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        return proxy(Connection.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "getMetaData" -> meta;
                 case "createStatement" -> stmt;
                 case "unwrap" -> null;
@@ -4377,29 +4132,20 @@ class DispatcherTest {
     }
 
     private static Connection failingOracleSchemaConnection(String token) {
-        DatabaseMetaData meta = (DatabaseMetaData) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{DatabaseMetaData.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        DatabaseMetaData meta = proxy(DatabaseMetaData.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "getDatabaseProductName" -> "Oracle";
                 case "unwrap" -> null;
                 case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
-        Statement stmt = (Statement) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{Statement.class},
-            (_proxy, method, args) -> switch (method.getName()) {
+        Statement stmt = proxy(Statement.class, (_proxy, method, args) -> switch (method.getName()) {
                 case "execute" -> throw new SQLException("schema-switch-" + token);
                 case "close" -> null;
                 case "unwrap" -> null;
                 case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
-        return (Connection) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{Connection.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        return proxy(Connection.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "getMetaData" -> meta;
                 case "createStatement" -> stmt;
                 case "unwrap" -> null;
@@ -4411,10 +4157,7 @@ class DispatcherTest {
     private static ResultSet resultSet(List<String> columns, List<List<Object>> rows) {
         final int[] index = {-1};
         final Object[] lastValue = {null};
-        return (ResultSet) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{ResultSet.class},
-            (_proxy, method, args) -> switch (method.getName()) {
+        return proxy(ResultSet.class, (_proxy, method, args) -> switch (method.getName()) {
                 case "next" -> ++index[0] < rows.size();
                 case "getString" -> {
                     Object value = rowCell(columns, rows.get(index[0]), args[0]);
@@ -4739,10 +4482,7 @@ class DispatcherTest {
         private boolean closed;
 
         private Statement proxy() {
-            return (Statement) Proxy.newProxyInstance(
-                DispatcherTest.class.getClassLoader(),
-                new Class<?>[]{Statement.class},
-                (_proxy, method, args) -> switch (method.getName()) {
+            return clutch.jdbc.JdbcTestSupport.proxy(Statement.class, (_proxy, method, args) -> switch (method.getName()) {
                     case "setQueryTimeout" -> {
                         if (queryTimeoutFailure != null) throw queryTimeoutFailure;
                         queryTimeoutSeconds = (Integer) args[0];
@@ -4783,20 +4523,14 @@ class DispatcherTest {
         );
 
         private Connection connection() {
-            DatabaseMetaData meta = (DatabaseMetaData) Proxy.newProxyInstance(
-                DispatcherTest.class.getClassLoader(),
-                new Class<?>[]{DatabaseMetaData.class},
-                (_proxy, method, _args) -> switch (method.getName()) {
+            DatabaseMetaData meta = proxy(DatabaseMetaData.class, (_proxy, method, _args) -> switch (method.getName()) {
                     case "getDatabaseProductName" -> "Oracle";
                     case "getUserName" -> "zjsy";
                     case "unwrap" -> null;
                     case "isWrapperFor" -> false;
                     default -> throw new UnsupportedOperationException(method.getName());
                 });
-            return (Connection) Proxy.newProxyInstance(
-                DispatcherTest.class.getClassLoader(),
-                new Class<?>[]{Connection.class},
-                (_proxy, method, _args) -> switch (method.getName()) {
+            return proxy(Connection.class, (_proxy, method, _args) -> switch (method.getName()) {
                     case "getMetaData" -> meta;
                     case "prepareStatement" -> preparedStatement((String) _args[0]);
                     case "unwrap" -> null;
@@ -4812,10 +4546,7 @@ class DispatcherTest {
             this.fetchSize = 0;
             this.fetchSizeBeforeExecute = false;
             final boolean[] executed = {false};
-            return (PreparedStatement) Proxy.newProxyInstance(
-                DispatcherTest.class.getClassLoader(),
-                new Class<?>[]{PreparedStatement.class},
-                (_proxy, method, args) -> switch (method.getName()) {
+            return proxy(PreparedStatement.class, (_proxy, method, args) -> switch (method.getName()) {
                     case "setQueryTimeout" -> {
                         queryTimeoutSeconds = (Integer) args[0];
                         yield null;
@@ -4847,10 +4578,7 @@ class DispatcherTest {
         private ResultSet resultSet() {
             List<Map<String, Object>> rows = rowsBySql.getOrDefault(lastSqlNormalized(), this.resultRows);
             List<String> columnLabels = resultSetColumnLabels(rows);
-            return (ResultSet) Proxy.newProxyInstance(
-                DispatcherTest.class.getClassLoader(),
-                new Class<?>[]{ResultSet.class},
-                new java.lang.reflect.InvocationHandler() {
+            return proxy(ResultSet.class, new java.lang.reflect.InvocationHandler() {
                     int index = -1;
                     Object lastValue;
                     @Override
@@ -4887,10 +4615,7 @@ class DispatcherTest {
         }
 
         private ResultSetMetaData resultSetMetaData(List<String> columnLabels) {
-            return (ResultSetMetaData) Proxy.newProxyInstance(
-                DispatcherTest.class.getClassLoader(),
-                new Class<?>[]{ResultSetMetaData.class},
-                (_proxy, method, args) -> switch (method.getName()) {
+            return proxy(ResultSetMetaData.class, (_proxy, method, args) -> switch (method.getName()) {
                     case "getColumnCount" -> columnLabels.size();
                     case "getColumnLabel" -> columnLabels.get(((Integer) args[0]) - 1);
                     case "getColumnTypeName" -> "VARCHAR";
@@ -4979,10 +4704,7 @@ class DispatcherTest {
         List<Map<String, Object>> columnRows = List.of();
 
         private Connection connection(String productName) {
-            DatabaseMetaData meta = (DatabaseMetaData) Proxy.newProxyInstance(
-                DispatcherTest.class.getClassLoader(),
-                new Class<?>[]{DatabaseMetaData.class},
-                (_proxy, method, args) -> switch (method.getName()) {
+            DatabaseMetaData meta = proxy(DatabaseMetaData.class, (_proxy, method, args) -> switch (method.getName()) {
                     case "getDatabaseProductName" -> productName;
                     case "getTables" -> {
                         lastMethod = "getTables";
@@ -5010,10 +4732,7 @@ class DispatcherTest {
                     case "isWrapperFor" -> false;
                     default -> throw new UnsupportedOperationException(method.getName());
                 });
-            return (Connection) Proxy.newProxyInstance(
-                DispatcherTest.class.getClassLoader(),
-                new Class<?>[]{Connection.class},
-                (_proxy, method, _args) -> switch (method.getName()) {
+            return proxy(Connection.class, (_proxy, method, _args) -> switch (method.getName()) {
                     case "getMetaData" -> meta;
                     case "unwrap" -> null;
                     case "isWrapperFor" -> false;
@@ -5024,10 +4743,7 @@ class DispatcherTest {
         private ResultSet metadataResultSet(List<String> columns, List<Map<String, Object>> rows) {
             final int[] index = {-1};
             final Object[] lastValue = {null};
-            return (ResultSet) Proxy.newProxyInstance(
-                DispatcherTest.class.getClassLoader(),
-                new Class<?>[]{ResultSet.class},
-                (_proxy, method, args) -> switch (method.getName()) {
+            return proxy(ResultSet.class, (_proxy, method, args) -> switch (method.getName()) {
                     case "next" -> ++index[0] < rows.size();
                     case "getString" -> {
                         Object value = rows.get(index[0]).get((String) args[0]);
@@ -5054,10 +4770,7 @@ class DispatcherTest {
         }
 
         private ResultSetMetaData resultSetMetaData(List<String> columns) {
-            return (ResultSetMetaData) Proxy.newProxyInstance(
-                DispatcherTest.class.getClassLoader(),
-                new Class<?>[]{ResultSetMetaData.class},
-                (_proxy, method, args) -> switch (method.getName()) {
+            return proxy(ResultSetMetaData.class, (_proxy, method, args) -> switch (method.getName()) {
                     case "getColumnCount" -> columns.size();
                     case "getColumnLabel" -> columns.get(((Integer) args[0]) - 1);
                     case "getColumnTypeName" -> "VARCHAR";
@@ -5080,15 +4793,6 @@ class DispatcherTest {
             row.put("TABLE_CAT", catalog);
             row.put("REMARKS", remarks);
             return row;
-        }
-
-        private Map<String, Object> columnRow(String name, String type, int nullable, int position) {
-            return columnRow(name, type, nullable, position, null, null);
-        }
-
-        private Map<String, Object> columnRow(String name, String type, int nullable, int position,
-                                              String catalog) {
-            return columnRow(name, type, nullable, position, catalog, null);
         }
 
         private Map<String, Object> columnRow(String name, String type, int nullable, int position,
