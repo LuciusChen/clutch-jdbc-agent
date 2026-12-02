@@ -5,7 +5,6 @@ import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -72,8 +71,7 @@ public class CursorManager {
      * carries its column names and types.
      */
     public FetchResult fetch(int cursorId, int fetchSize) throws SQLException {
-        Cursor c = cursors.get(cursorId);
-        if (c == null) throw new SQLException("Unknown cursor id: " + cursorId);
+        Cursor c = requireCursor(cursorId);
 
         List<List<Object>> rows = new ArrayList<>(fetchSize);
         boolean done = false;
@@ -94,31 +92,33 @@ public class CursorManager {
 
     /** Return the owning connection id for {@code cursorId}. */
     public int connectionId(int cursorId) throws SQLException {
-        Cursor c = cursors.get(cursorId);
-        if (c == null) throw new SQLException("Unknown cursor id: " + cursorId);
-        return c.connId();
+        return requireCursor(cursorId).connId();
     }
 
     /** Return the live Statement backing {@code cursorId}. */
     public Statement statement(int cursorId) throws SQLException {
-        Cursor c = cursors.get(cursorId);
-        if (c == null) throw new SQLException("Unknown cursor id: " + cursorId);
-        return c.stmt();
+        return requireCursor(cursorId).stmt();
     }
 
     /** Return which of the connection's sessions {@code cursorId} reads from. */
     public Lane lane(int cursorId) throws SQLException {
+        return requireCursor(cursorId).lane();
+    }
+
+    private Cursor requireCursor(int cursorId) throws SQLException {
         Cursor c = cursors.get(cursorId);
-        if (c == null) throw new SQLException("Unknown cursor id: " + cursorId);
-        return c.lane();
+        if (c == null) {
+            throw new SQLException("Unknown cursor id: " + cursorId);
+        }
+        return c;
     }
 
     /** Close and remove the cursor for {@code cursorId}. No-op if already closed. */
     public void close(int cursorId) {
         Cursor c = cursors.remove(cursorId);
         if (c == null) return;
-        closeResultSetQuietly(c.rs());
-        closeStatementQuietly(c.stmt());
+        JdbcSupport.closeQuietly(c.rs(), LOG, "ResultSet");
+        JdbcSupport.closeQuietly(c.stmt(), LOG, "Statement");
     }
 
     /** Close all cursors belonging to a connection (called on disconnect). */
@@ -164,22 +164,4 @@ public class CursorManager {
 
     public record FetchResult(List<String> columns, List<String> types,
                               List<List<Object>> rows, boolean done) {}
-
-    private void closeResultSetQuietly(ResultSet rs) {
-        try {
-            rs.close();
-        } catch (Exception e) {
-            LOG.log(System.Logger.Level.WARNING,
-                "Failed to close ResultSet during cursor cleanup", e);
-        }
-    }
-
-    private void closeStatementQuietly(Statement stmt) {
-        try {
-            stmt.close();
-        } catch (Exception e) {
-            LOG.log(System.Logger.Level.WARNING,
-                "Failed to close Statement during cursor cleanup", e);
-        }
-    }
 }

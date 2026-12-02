@@ -8,10 +8,9 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.SynchronousQueue;
-import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -103,7 +102,7 @@ public class Agent {
             throws IOException {
         // Signal readiness to Emacs.
         writeLine(mapper, out,
-            Response.ok(0, java.util.Map.of("agent", "clutch-jdbc-agent", "ready", true)));
+            Response.ok(0, Map.of("agent", "clutch-jdbc-agent", "ready", true)));
 
         // Main loop: one request per line.
         String line;
@@ -136,19 +135,8 @@ public class Agent {
     }
 
     static ExecutorService newRequestPool() {
-        ThreadPoolExecutor pool = new ThreadPoolExecutor(
-            MAX_CONCURRENT_REQUESTS,
-            MAX_CONCURRENT_REQUESTS,
-            60L,
-            TimeUnit.SECONDS,
-            new SynchronousQueue<>(),
-            r -> {
-                Thread t = new Thread(r, "clutch-jdbc-request");
-                t.setDaemon(true);
-                return t;
-            });
-        pool.allowCoreThreadTimeOut(true);
-        return pool;
+        return JdbcSupport.newBoundedDaemonPool(
+            MAX_CONCURRENT_REQUESTS, "clutch-jdbc-request");
     }
 
     private static void handleRequest(Dispatcher dispatcher, ObjectMapper mapper,

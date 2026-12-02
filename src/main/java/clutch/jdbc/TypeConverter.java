@@ -143,9 +143,9 @@ public class TypeConverter {
                         && Character.isHighSurrogate(preview.charAt(preview.length() - 1))) {
                     preview = preview.substring(0, preview.length() - 1);
                 }
-                return java.util.Map.of("__type", "clob", "length", len, "preview", preview);
+                return Map.of("__type", "clob", "length", len, "preview", preview);
             } finally {
-                freeQuietly(clob);
+                JdbcSupport.freeQuietly(clob);
             }
         }
         if (val instanceof Blob) {
@@ -158,7 +158,7 @@ public class TypeConverter {
                 }
                 return blobBytesToMap(blob.getBytes(1, (int) len), len);
             } finally {
-                freeQuietly(blob);
+                JdbcSupport.freeQuietly(blob);
             }
         }
         if (val instanceof byte[] bytes) return blobBytesToMap(bytes, bytes.length);
@@ -173,22 +173,6 @@ public class TypeConverter {
         // Fallback: getString() for anything else (e.g. Oracle-specific types).
         String s = rs.getString(col);
         return boundedTextCell(s != null ? s : val.toString());
-    }
-
-    private static void freeQuietly(Clob clob) {
-        try {
-            clob.free();
-        } catch (SQLException | UnsupportedOperationException | AbstractMethodError ignored) {
-            // Optional JDBC 4 cleanup; drivers without locator free() ignore it.
-        }
-    }
-
-    private static void freeQuietly(Blob blob) {
-        try {
-            blob.free();
-        } catch (SQLException | UnsupportedOperationException | AbstractMethodError ignored) {
-            // Optional JDBC 4 cleanup; drivers without locator free() ignore it.
-        }
     }
 
     private static String boundedTextCell(String value) throws SQLException {

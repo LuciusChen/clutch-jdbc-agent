@@ -14,9 +14,9 @@ import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-final class DispatcherDiagnostics {
+import static clutch.jdbc.JdbcSupport.entryMap;
 
-    private record SecretBinding(String key, String value) {}
+final class DispatcherDiagnostics {
 
     /** Minimum secret value length for the conservative boundary-aware fallback. */
     private static final int MIN_SECRET_FALLBACK_LENGTH = 8;
@@ -49,6 +49,25 @@ final class DispatcherDiagnostics {
     private final ThreadLocal<String> generatedSqlContext;
     private final ThreadLocal<Boolean> executionNotStartedContext;
 
+    private record RedactionContext(String rawUrl, String redactedUrl, List<String> secretValues) {
+        String sanitize(String text) {
+            if (text == null || text.isBlank()) {
+                return text;
+            }
+            String sanitized = text;
+            if (rawUrl != null) {
+                sanitized = sanitized.replace(rawUrl, redactedUrl);
+            }
+            sanitized = redactStructuredSecretAssignments(sanitized);
+            for (String secret : secretValues) {
+                if (secret.length() >= MIN_SECRET_FALLBACK_LENGTH) {
+                    sanitized = redactAtBoundaries(sanitized, secret);
+                }
+            }
+            return sanitized;
+        }
+    }
+
     DispatcherDiagnostics(Set<String> metadataOps, ThreadLocal<String> generatedSqlContext,
                           ThreadLocal<Boolean> executionNotStartedContext) {
         this.metadataOps = metadataOps;
@@ -57,17 +76,18 @@ final class DispatcherDiagnostics {
     }
 
     String requestErrorMessage(Request req, Exception e) {
+        RedactionContext redaction = redactionContext(req);
         if ("connect".equals(req.op)) {
-            return formatConnectException(req, e);
+            return formatConnectException(redaction, e);
         }
-        return throwableMessage(req, e);
+        return throwableMessage(redaction, e);
     }
 
     String requestErrorCategory(Request req, Throwable throwable) {
         if (throwable instanceof IllegalArgumentException) {
             return "protocol";
         }
-        if (isMetadataOperation(req.op)) {
+        if (metadataOps.contains(req.op)) {
             return "metadata";
         }
         return switch (req.op) {
@@ -85,14 +105,12 @@ final class DispatcherDiagnostics {
     Map<String, Object> requestDiagnostics(Request req, String category,
                                            Throwable throwable, String rawMessage,
                                            Integer connId, boolean connectionInvalidated) {
+        RedactionContext redaction = redactionContext(req);
         String raw = (rawMessage != null && !rawMessage.isBlank())
             ? rawMessage
-            : throwableMessage(req, throwable);
-        Map<String, Object> context = new LinkedHashMap<>(requestContext(req, connId));
-        if (currentGeneratedSql() != null) {
-            context.put("generated-sql", currentGeneratedSql());
-        }
-        List<Map<String, Object>> causeChain = diagnosticCauseChain(req, throwable);
+            : throwableMessage(redaction, throwable);
+        Map<String, Object> context = enrichedRequestContext(req, connId);
+        List<Map<String, Object>> causeChain = diagnosticCauseChain(redaction, throwable);
         return entryMap(
             "category", category,
             "op", req.op,
@@ -111,37 +129,30 @@ final class DispatcherDiagnostics {
     }
 
     Map<String, Object> requestDebugPayload(Request req, Throwable throwable, Integer connId) {
-        if (!debugRequested(req)) {
+        if (!Boolean.TRUE.equals(req.params.get("debug"))) {
             return null;
         }
-        Map<String, Object> requestContext = new LinkedHashMap<>(requestContext(req, connId));
-        if (currentGeneratedSql() != null) {
-            requestContext.put("generated-sql", currentGeneratedSql());
-        }
+        Map<String, Object> requestContext = enrichedRequestContext(req, connId);
         return entryMap(
             "thread", Thread.currentThread().getName(),
             "request-context", requestContext.isEmpty() ? null : requestContext,
-            "stack-trace", sanitizedStackTrace(req, throwable));
+            "stack-trace", sanitizedStackTrace(redactionContext(req), throwable));
     }
 
-    private boolean isMetadataOperation(String op) {
-        return metadataOps.contains(op);
-    }
-
-    private String formatConnectException(Request req, Throwable throwable) {
+    private String formatConnectException(RedactionContext redaction, Throwable throwable) {
         List<String> parts = new ArrayList<>();
         Throwable current = throwable;
         while (current != null && parts.size() < 4) {
-            String rendered = renderConnectThrowable(req, current);
+            String rendered = renderConnectThrowable(redaction, current);
             if (!parts.contains(rendered)) {
                 parts.add(rendered);
             }
             current = current.getCause();
         }
-        return sanitizeVisibleText(req, String.join(" <- ", parts));
+        return String.join(" <- ", parts);
     }
 
-    private String renderConnectThrowable(Request req, Throwable throwable) {
+    private String renderConnectThrowable(RedactionContext redaction, Throwable throwable) {
         StringBuilder rendered = new StringBuilder(throwable.getClass().getSimpleName());
         if (throwable instanceof SQLException sqlException) {
             if (sqlException.getSQLState() != null && !sqlException.getSQLState().isBlank()) {
@@ -152,18 +163,19 @@ final class DispatcherDiagnostics {
             }
         }
         if (throwable.getMessage() != null && !throwable.getMessage().isBlank()) {
-            rendered.append(": ").append(sanitizeVisibleText(req, throwable.getMessage()));
+            rendered.append(": ").append(redaction.sanitize(throwable.getMessage()));
         }
         return rendered.toString();
     }
 
-    private List<Map<String, Object>> diagnosticCauseChain(Request req, Throwable throwable) {
+    private List<Map<String, Object>> diagnosticCauseChain(RedactionContext redaction,
+                                                           Throwable throwable) {
         List<Map<String, Object>> causeChain = new ArrayList<>();
         Throwable current = throwable;
         while (current != null && causeChain.size() < 4) {
             causeChain.add(entryMap(
                 "exception-class", current.getClass().getName(),
-                "message", throwableMessage(req, current),
+                "message", throwableMessage(redaction, current),
                 "sql-state", sqlState(current),
                 "vendor-code", vendorCode(current)));
             current = current.getCause();
@@ -171,24 +183,34 @@ final class DispatcherDiagnostics {
         return causeChain;
     }
 
+    private Map<String, Object> enrichedRequestContext(Request req, Integer connId) {
+        Map<String, Object> context = new LinkedHashMap<>(requestContext(req, connId));
+        String generatedSql = generatedSqlContext.get();
+        if (generatedSql != null) {
+            context.put("generated-sql", generatedSql);
+        }
+        return context;
+    }
+
     private Map<String, Object> requestContext(Request req, Integer connId) {
         if ("connect".equals(req.op)) {
             @SuppressWarnings("unchecked")
-            Map<String, String> props = (Map<String, String>) req.params.get("props");
+            Map<String, String> props = req.params.get("props") instanceof Map<?, ?> map
+                ? (Map<String, String>) map : null;
             List<String> propertyKeys = null;
             if (props != null && !props.isEmpty()) {
                 propertyKeys = new ArrayList<>(props.keySet());
                 propertyKeys.sort(String::compareTo);
             }
             return entryMap(
-                "redacted-url", redactJdbcUrl((String) req.params.get("url")),
-                "user", nonBlankString((String) req.params.get("user")),
+                "redacted-url", redactJdbcUrl(req.stringOrNull("url")),
+                "user", nonBlankString(req.stringOrNull("user")),
                 "property-keys", propertyKeys,
                 "connect-timeout-seconds", req.intOrNull("connect-timeout-seconds"),
                 "network-timeout-seconds", req.intOrNull("network-timeout-seconds"));
         }
         if ("execute".equals(req.op) || "execute-params".equals(req.op)) {
-            String sql = optionalStringParam(req, "sql");
+            String sql = req.stringOrNull("sql");
             return entryMap(
                 "sql-length", sql != null ? sql.length() : null,
                 "fetch-size", req.intOrNull("fetch-size"),
@@ -203,46 +225,39 @@ final class DispatcherDiagnostics {
         if ("cancel".equals(req.op)) {
             return entryMap("target-conn-id", connId != null ? connId : req.intOrNull("conn-id"));
         }
-        if (isMetadataOperation(req.op)) {
+        if (metadataOps.contains(req.op)) {
             return entryMap(
-                "catalog", nonBlankString(optionalStringParam(req, "catalog")),
-                "schema", nonBlankString(optionalStringParam(req, "schema")),
-                "table", nonBlankString(optionalStringParam(req, "table")),
-                "name", nonBlankString(optionalStringParam(req, "name")),
-                "type", nonBlankString(optionalStringParam(req, "type")),
-                "prefix", nonBlankString(optionalStringParam(req, "prefix")),
-                "identity", nonBlankString(optionalStringParam(req, "identity")));
+                "catalog", nonBlankString(req.stringOrNull("catalog")),
+                "schema", nonBlankString(req.stringOrNull("schema")),
+                "table", nonBlankString(req.stringOrNull("table")),
+                "name", nonBlankString(req.stringOrNull("name")),
+                "type", nonBlankString(req.stringOrNull("type")),
+                "prefix", nonBlankString(req.stringOrNull("prefix")),
+                "identity", nonBlankString(req.stringOrNull("identity")));
         }
         return Map.of();
     }
 
-    private boolean debugRequested(Request req) {
-        return Boolean.TRUE.equals(req.params.get("debug"));
+    private RedactionContext redactionContext(Request req) {
+        String url = nonBlankString(req.stringOrNull("url"));
+        String redactedUrl = url != null ? redactJdbcUrl(url) : null;
+        return new RedactionContext(url, redactedUrl, secretRequestValues(req, url));
     }
 
-    private String optionalStringParam(Request req, String key) {
-        Object value = req.params.get(key);
-        return value instanceof String string ? string : null;
-    }
-
-    private String currentGeneratedSql() {
-        return generatedSqlContext.get();
-    }
-
-    private String throwableMessage(Request req, Throwable throwable) {
+    private String throwableMessage(RedactionContext redaction, Throwable throwable) {
         if (throwable == null || throwable.getMessage() == null || throwable.getMessage().isBlank()) {
             return null;
         }
-        return sanitizeVisibleText(req, throwable.getMessage());
+        return redaction.sanitize(throwable.getMessage());
     }
 
-    private String sanitizedStackTrace(Request req, Throwable throwable) {
+    private String sanitizedStackTrace(RedactionContext redaction, Throwable throwable) {
         if (throwable == null) {
             return null;
         }
         StringWriter writer = new StringWriter();
         throwable.printStackTrace(new PrintWriter(writer));
-        return sanitizeVisibleText(req, writer.toString().strip());
+        return redaction.sanitize(writer.toString().strip());
     }
 
     private String sqlState(Throwable throwable) {
@@ -262,18 +277,15 @@ final class DispatcherDiagnostics {
     }
 
     private String nonBlankString(String value) {
-        if (value == null || value.isBlank()) {
-            return null;
-        }
-        return value;
+        return (value == null || value.isBlank()) ? null : value;
     }
 
-    private String redactJdbcUrl(String url) {
+    private static String redactJdbcUrl(String url) {
         if (url == null) {
             return null;
         }
         Matcher assignments = URL_ASSIGNMENT_PATTERN.matcher(url);
-        StringBuffer rendered = new StringBuffer();
+        StringBuilder rendered = new StringBuilder();
         while (assignments.find()) {
             String replacement = assignments.group(0);
             if (isSecretParameterName(assignments.group(2))) {
@@ -293,30 +305,9 @@ final class DispatcherDiagnostics {
         return redacted;
     }
 
-    /**
-     * Sanitizes visible text without over-redacting diagnostic information.
-     */
-    private String sanitizeVisibleText(Request req, String text) {
-        if (text == null || text.isBlank()) {
-            return text;
-        }
-        String sanitized = text;
-        String url = optionalStringParam(req, "url");
-        if (url != null && !url.isBlank()) {
-            sanitized = sanitized.replace(url, redactJdbcUrl(url));
-        }
-        sanitized = redactStructuredSecretAssignments(sanitized);
-        for (SecretBinding binding : secretRequestBindings(req)) {
-            if (binding.value.length() >= MIN_SECRET_FALLBACK_LENGTH) {
-                sanitized = redactAtBoundaries(sanitized, binding.value);
-            }
-        }
-        return sanitized;
-    }
-
-    private String redactStructuredSecretAssignments(String text) {
+    private static String redactStructuredSecretAssignments(String text) {
         Matcher matcher = STRUCTURED_ASSIGNMENT_PATTERN.matcher(text);
-        StringBuffer rendered = new StringBuffer();
+        StringBuilder rendered = new StringBuilder();
         boolean changed = false;
         while (matcher.find()) {
             String key = matcher.group(1);
@@ -334,7 +325,7 @@ final class DispatcherDiagnostics {
         return rendered.toString();
     }
 
-    private String redactAtBoundaries(String text, String value) {
+    private static String redactAtBoundaries(String text, String value) {
         int index = 0;
         StringBuilder result = null;
         while (index < text.length()) {
@@ -370,51 +361,42 @@ final class DispatcherDiagnostics {
         return Character.isLetterOrDigit(c) || c == '_' || c == '-';
     }
 
-    private List<SecretBinding> secretRequestBindings(Request req) {
+    private List<String> secretRequestValues(Request req, String url) {
         if (!"connect".equals(req.op)) {
             return List.of();
         }
-        List<SecretBinding> bindings = new ArrayList<>();
-        String password = optionalStringParam(req, "password");
-        if (password != null && !password.isBlank()) {
-            bindings.add(new SecretBinding("password", password));
+        List<String> secrets = new ArrayList<>();
+        String password = nonBlankString(req.stringOrNull("password"));
+        if (password != null) {
+            secrets.add(password);
         }
-        String url = optionalStringParam(req, "url");
-        if (url != null && !url.isBlank()) {
-            bindings.addAll(secretUrlBindings(url));
+        if (url != null) {
+            Matcher assignments = URL_ASSIGNMENT_PATTERN.matcher(url);
+            while (assignments.find()) {
+                String value = assignments.group(4);
+                if (isSecretParameterName(assignments.group(2)) && !value.isBlank()) {
+                    secrets.add(value);
+                }
+            }
+            Matcher oracleCredentials = ORACLE_EMBEDDED_CREDENTIAL_PATTERN.matcher(url);
+            if (oracleCredentials.matches()) {
+                secrets.add(oracleCredentials.group(3));
+            }
         }
-        Object propsObject = req.params.get("props");
-        if (propsObject instanceof Map<?, ?> props) {
+        if (req.params.get("props") instanceof Map<?, ?> props) {
             for (Map.Entry<?, ?> entry : props.entrySet()) {
-                if (!(entry.getKey() instanceof String key) || !(entry.getValue() instanceof String value)) {
-                    continue;
-                }
-                if (isSecretParameterName(key) && !value.isBlank()) {
-                    bindings.add(new SecretBinding(key, value));
+                if (entry.getKey() instanceof String key
+                    && entry.getValue() instanceof String value
+                    && isSecretParameterName(key)
+                    && !value.isBlank()) {
+                    secrets.add(value);
                 }
             }
         }
-        return bindings;
+        return secrets;
     }
 
-    private List<SecretBinding> secretUrlBindings(String url) {
-        List<SecretBinding> bindings = new ArrayList<>();
-        Matcher assignments = URL_ASSIGNMENT_PATTERN.matcher(url);
-        while (assignments.find()) {
-            String key = assignments.group(2);
-            String value = assignments.group(4);
-            if (isSecretParameterName(key) && !value.isBlank()) {
-                bindings.add(new SecretBinding(key, value));
-            }
-        }
-        Matcher oracleCredentials = ORACLE_EMBEDDED_CREDENTIAL_PATTERN.matcher(url);
-        if (oracleCredentials.matches()) {
-            bindings.add(new SecretBinding("password", oracleCredentials.group(3)));
-        }
-        return bindings;
-    }
-
-    private boolean isSecretParameterName(String key) {
+    private static boolean isSecretParameterName(String key) {
         String normalized = key.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9]", "");
         for (String suffix : SECRET_PARAM_SUFFIXES) {
             if (normalized.equals(suffix) || normalized.endsWith(suffix)) {
@@ -422,16 +404,5 @@ final class DispatcherDiagnostics {
             }
         }
         return false;
-    }
-
-    private Map<String, Object> entryMap(Object... kvs) {
-        Map<String, Object> map = new LinkedHashMap<>();
-        for (int i = 0; i < kvs.length; i += 2) {
-            Object value = kvs[i + 1];
-            if (value != null) {
-                map.put((String) kvs[i], value);
-            }
-        }
-        return map;
     }
 }

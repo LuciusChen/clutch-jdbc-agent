@@ -2,6 +2,7 @@ package clutch.jdbc.handler;
 
 import clutch.jdbc.ConnectionManager;
 import clutch.jdbc.CursorManager;
+import clutch.jdbc.JdbcSupport;
 import clutch.jdbc.model.Request;
 import clutch.jdbc.model.Response;
 import com.fasterxml.jackson.core.JsonProcessingException;
@@ -21,6 +22,7 @@ import java.sql.Statement;
 import java.sql.Types;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -32,12 +34,11 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.SynchronousQueue;
-import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Consumer;
 import java.util.regex.Pattern;
 
 /**
@@ -69,7 +70,8 @@ public class Dispatcher {
 
     private final ConnectionManager connMgr;
     private final CursorManager cursorMgr;
-    private final ExecutorService executePool = newExecutePool();
+    private final ExecutorService executePool =
+        JdbcSupport.newBoundedDaemonPool(MAX_CONCURRENT_JDBC_TASKS, "clutch-jdbc-execute");
     private final Map<Integer, ConnectionLocks> connectionLocks = new ConcurrentHashMap<>();
     private final Map<Integer, StartingExecution> startingExecutions = new ConcurrentHashMap<>();
     private final Map<Integer, RunningStatement> runningStatements = new ConcurrentHashMap<>();
@@ -151,7 +153,7 @@ public class Dispatcher {
             }
             Integer connId = lockConnectionId(req);
             if (connId == null) {
-                return dispatchUnlocked(req, CursorManager.Lane.METADATA);
+                return dispatchUnlocked(req, null);
             }
             if (requestUsesAllConnectionLocks(req)) {
                 return withAllConnectionLocks(
@@ -176,19 +178,14 @@ public class Dispatcher {
 
     private Response errorResponse(Request req, Exception e) {
         String message = diagnostics.requestErrorMessage(req, e);
-        Integer connId = requestConnectionId(req);
-        Map<String, Object> diag =
-            diagnostics.requestDiagnostics(
-                req, diagnostics.requestErrorCategory(req, e), e, message, connId,
-                connectionInvalidated(req, connId));
-        Map<String, Object> debugPayload = diagnostics.requestDebugPayload(req, e, connId);
         if ("connect".equals(req.op)) {
             LOG.log(System.Logger.Level.ERROR,
                 "Connect request {0} failed: {1}",
                 req.id,
                 message);
         }
-        return Response.error(req.id, message, diag, debugPayload);
+        return errorResponse(
+            req, message, diagnostics.requestErrorCategory(req, e), e, requestConnectionId(req));
     }
 
     private Response errorResponse(Request req, String message, String category) {
@@ -304,8 +301,8 @@ public class Dispatcher {
             case "rollback-savepoint" -> rollbackSavepoint(req);
             case "release-savepoint" -> releaseSavepoint(req);
             case "cancel" -> cancel(req);
-            case "execute" -> execute(req);
-            case "execute-params" -> executeParams(req);
+            case "execute" -> execute(req, false);
+            case "execute-params" -> execute(req, true);
             case "fetch" -> fetch(req);
             case "close-cursor" -> closeCursor(req);
             default -> errorResponse(req, "Unknown op: " + req.op, "protocol");
@@ -391,17 +388,17 @@ public class Dispatcher {
 
     @SuppressWarnings("unchecked")
     private Response connect(Request req) throws SQLException {
-        String url = (String) req.params.get("url");
-        String driverClass = (String) req.params.get("driver-class");
-        String user = (String) req.params.get("user");
-        String password = (String) req.params.get("password");
+        String url = req.getOptionalString("url");
+        String driverClass = req.getOptionalString("driver-class");
+        String user = req.getOptionalString("user");
+        String password = req.getOptionalString("password");
         Map<String, String> props =
             (Map<String, String>) req.params.getOrDefault("props", Map.of());
         Integer connectTimeoutSeconds = req.getOptionalInt("connect-timeout-seconds");
         Integer networkTimeoutSeconds = req.getOptionalInt("network-timeout-seconds");
         Integer validateAfterIdleSeconds =
             req.getOptionalInt("validate-after-idle-seconds");
-        boolean autoCommit = getBoolean(req, "auto-commit", true);
+        boolean autoCommit = req.getBoolean("auto-commit", true);
 
         if (url == null) {
             return errorResponse(req, "connect: 'url' is required", "protocol");
@@ -470,7 +467,7 @@ public class Dispatcher {
 
     private Response setAutoCommit(Request req) throws SQLException {
         int connId = req.getInt("conn-id");
-        boolean autoCommit = getBoolean(req, "auto-commit", true);
+        boolean autoCommit = req.getBoolean("auto-commit", true);
         connMgr.setAutoCommit(connId, autoCommit);
         return Response.ok(req.id, Map.of("conn-id", connId, "auto-commit", autoCommit));
     }
@@ -561,11 +558,12 @@ public class Dispatcher {
         return messages;
     }
 
-    private Response execute(Request req) throws Exception {
+    private Response execute(Request req, boolean parameterized) throws Exception {
         int connId = req.getInt("conn-id");
         String input = req.getString("sql");
-        int fetchSize = getFetchSize(req);
+        int fetchSize = req.getFetchSize(DEFAULT_FETCH_SIZE, MAX_FETCH_SIZE);
         int executeTimeout = getQueryTimeout(req);
+        List<?> values = parameterized ? preparedValues(req) : null;
 
         Response preflightFailure = idlePrimaryPreflight(req, connId);
         if (preflightFailure != null) {
@@ -573,29 +571,17 @@ public class Dispatcher {
         }
         Connection conn = connMgr.getPrimary(connId);
         String sql = normalizedSql(conn, input);
-        Statement stmt = conn.createStatement();
-        return executeStatement(
-            req, connId, stmt, () -> stmt.execute(sql), fetchSize, executeTimeout, null);
-    }
-
-    private Response executeParams(Request req) throws Exception {
-        int connId = req.getInt("conn-id");
-        String input = req.getString("sql");
-        int fetchSize = getFetchSize(req);
-        int executeTimeout = getQueryTimeout(req);
-        List<?> values = preparedValues(req);
-        Response preflightFailure = idlePrimaryPreflight(req, connId);
-        if (preflightFailure != null) {
-            return preflightFailure;
+        if (!parameterized) {
+            Statement stmt = conn.createStatement();
+            return executeStatement(
+                req, connId, stmt, () -> stmt.execute(sql), fetchSize, executeTimeout, null);
         }
-        Connection conn = connMgr.getPrimary(connId);
-        String sql = normalizedSql(conn, input);
         PreparedStatement stmt = conn.prepareStatement(sql);
         List<Blob> blobsToFree = new ArrayList<>();
         try {
             bindValues(values, conn, stmt, blobsToFree);
         } catch (Exception error) {
-            closeStatementQuietly(stmt);
+            JdbcSupport.closeQuietly(stmt, LOG, "JDBC statement");
             freeBlobsQuietly(blobsToFree);
             throw error;
         }
@@ -611,44 +597,39 @@ public class Dispatcher {
         RunningStatement running = null;
         Integer cursorId = null;
         boolean cursorResponseReady = false;
-        boolean abandonStatement = false;
+        AtomicBoolean abandonStatement = new AtomicBoolean(false);
         AtomicBoolean cleanupDone = new AtomicBoolean(false);
         AtomicBoolean cleanupOnWorkerExit = new AtomicBoolean(false);
         try {
             setQueryTimeoutQuietly(stmt, executeTimeout);
-            setFetchSizeQuietly(stmt, fetchSize);
+            JdbcSupport.setFetchSizeQuietly(stmt, fetchSize);
             running = beginRunningStatement(connId, req.id, stmt);
             StartingExecution starting = startingExecutions.get(req.id);
-            CountDownLatch workerFinished = new CountDownLatch(1);
-            Future<Boolean> future;
+            boolean isQuery;
             try {
-                future = executePool.submit(() -> {
-                    try {
+                isQuery = runTimedWorker(
+                    stmt, executeTimeout,
+                    () -> {
                         if (starting != null && !starting.claim()) {
                             throw new CancellationException("Query cancelled before execution");
                         }
                         return executeAction.call();
-                    } finally {
+                    },
+                    () -> cleanupOnWorkerExit.set(true),
+                    () -> {
                         if (cleanupOnWorkerExit.get()) {
                             runCleanupOnce(executeCleanup, cleanupDone);
                         }
-                        workerFinished.countDown();
-                    }
-                });
+                    },
+                    terminated -> {
+                        if (!terminated) {
+                            abandonStatement.set(true);
+                            poisonConnection(connId);
+                        }
+                    });
             } catch (RejectedExecutionException e) {
                 return errorResponse(req, EXECUTOR_OVERLOADED_ERROR, "internal", e, connId);
-            }
-            boolean isQuery;
-            try {
-                isQuery = awaitTask(future, executeTimeout);
             } catch (TimeoutException e) {
-                cleanupOnWorkerExit.set(true);
-                future.cancel(true);
-                cancelStatementQuietly(stmt);
-                if (!awaitWorkerTermination(workerFinished)) {
-                    abandonStatement = true;
-                    poisonConnection(connId);
-                }
                 return errorResponse(req, "Query timed out after " + executeTimeout + "s",
                     "timeout", e, connId);
             } catch (ExecutionException e) {
@@ -665,7 +646,7 @@ public class Dispatcher {
 
             List<String> messages = statementWarnings(stmt);
             if (!isQuery) {
-                Map<String, Object> result = new java.util.LinkedHashMap<>();
+                Map<String, Object> result = new LinkedHashMap<>();
                 result.put("type", "dml");
                 result.put("affected-rows", stmt.getUpdateCount());
                 if (!messages.isEmpty()) result.put("messages", messages);
@@ -673,7 +654,7 @@ public class Dispatcher {
             }
 
             ResultSet rs = stmt.getResultSet();
-            setFetchSizeQuietly(rs, fetchSize);
+            JdbcSupport.setFetchSizeQuietly(rs, fetchSize);
             cursorId = cursorMgr.register(connId, stmt, rs);
             CursorManager.FetchResult first;
             try {
@@ -685,7 +666,7 @@ public class Dispatcher {
                 return errorResponse(req, e.getMessage(),
                     fetchFailureCategory(running, e), e, connId);
             }
-            Map<String, Object> result = new java.util.LinkedHashMap<>();
+            Map<String, Object> result = new LinkedHashMap<>();
             result.put("type", "query");
             result.put("cursor-id", first.done() ? null : cursorId);
             result.put("columns", first.columns());
@@ -700,13 +681,13 @@ public class Dispatcher {
                 finishRunningStatement(connId, running);
             }
             if (cursorId == null) {
-                if (!abandonStatement) {
-                    closeStatementQuietly(stmt);
+                if (!abandonStatement.get()) {
+                    JdbcSupport.closeQuietly(stmt, LOG, "JDBC statement");
                 }
             } else if (!cursorResponseReady) {
                 cursorMgr.close(cursorId);
             }
-            if (!abandonStatement) {
+            if (!abandonStatement.get()) {
                 runCleanupOnce(executeCleanup, cleanupDone);
             }
             connMgr.markPrimaryUsed(connId);
@@ -738,7 +719,7 @@ public class Dispatcher {
 
     private String normalizedSql(Connection conn, String input) throws SQLException {
         String sql = input.stripTrailing();
-        if (!sql.endsWith(";") || (PLSQL_UNIT.matcher(sql).lookingAt() && MetadataOps.isOracle(conn))) {
+        if (!sql.endsWith(";") || (PLSQL_UNIT.matcher(sql).lookingAt() && JdbcSupport.isOracle(conn))) {
             return sql;
         }
         return sql.replaceAll(";+$", "");
@@ -837,12 +818,7 @@ public class Dispatcher {
 
     private void freeBlobsQuietly(List<Blob> blobs) {
         for (Blob blob : blobs) {
-            try {
-                blob.free();
-            } catch (Exception error) {
-                LOG.log(System.Logger.Level.WARNING,
-                    "Failed to free JDBC BLOB parameter during cleanup", error);
-            }
+            JdbcSupport.freeQuietly(blob, LOG);
         }
     }
 
@@ -872,7 +848,7 @@ public class Dispatcher {
 
     private Response fetch(Request req) throws Exception {
         int cursorId = req.getInt("cursor-id");
-        int fetchSize = getFetchSize(req);
+        int fetchSize = req.getFetchSize(DEFAULT_FETCH_SIZE, MAX_FETCH_SIZE);
         int fetchTimeout = getQueryTimeout(req);
         int connId = cursorMgr.connectionId(cursorId);
         CursorManager.Lane lane = cursorMgr.lane(cursorId);
@@ -884,13 +860,15 @@ public class Dispatcher {
             try {
                 CursorManager.FetchResult fr = fetchCursorBatch(
                     connId, cursorId, fetchSize, stmt, fetchTimeout, lane);
-                Map<String, Object> result = new java.util.LinkedHashMap<>();
+                Map<String, Object> result = new LinkedHashMap<>();
                 result.put("cursor-id", fr.done() ? null : cursorId);
                 result.put("rows", fr.rows());
                 result.put("done", fr.done());
                 return Response.ok(req.id, result);
             } catch (SQLException e) {
-                handleFetchConnectionFailure(connId, lane, e);
+                if (ConnectionManager.isConnectionFailure(e)) {
+                    invalidateLane(connId, lane);
+                }
                 return errorResponse(req, e.getMessage(),
                     fetchFailureCategory(running, e), e, connId);
             }
@@ -930,7 +908,7 @@ public class Dispatcher {
         }
         return switch (req.op) {
             case "fetch" -> {
-                getFetchSize(req);
+                req.getFetchSize(DEFAULT_FETCH_SIZE, MAX_FETCH_SIZE);
                 getQueryTimeout(req);
                 yield cursorMgr.connectionId(req.getInt("cursor-id"));
             }
@@ -1028,37 +1006,57 @@ public class Dispatcher {
         runningStatements.remove(connId, running);
     }
 
+    private <T> T runTimedWorker(Statement stmt, int timeoutSeconds,
+                                 Callable<T> task,
+                                 Runnable beforeCancelOnTimeout,
+                                 Runnable onWorkerFinally,
+                                 Consumer<Boolean> onTimeout)
+            throws InterruptedException, ExecutionException, TimeoutException {
+        CountDownLatch workerFinished = new CountDownLatch(1);
+        Future<T> future = executePool.submit(() -> {
+            try {
+                return task.call();
+            } finally {
+                if (onWorkerFinally != null) {
+                    onWorkerFinally.run();
+                }
+                workerFinished.countDown();
+            }
+        });
+        try {
+            return awaitTask(future, timeoutSeconds);
+        } catch (TimeoutException e) {
+            if (beforeCancelOnTimeout != null) {
+                beforeCancelOnTimeout.run();
+            }
+            future.cancel(true);
+            cancelStatementQuietly(stmt);
+            onTimeout.accept(awaitWorkerTermination(workerFinished));
+            throw e;
+        }
+    }
+
     private CursorManager.FetchResult fetchCursorBatch(int connId, int cursorId, int fetchSize,
                                                        Statement stmt, int timeoutSeconds,
                                                        CursorManager.Lane lane)
             throws Exception {
-        CountDownLatch workerFinished = new CountDownLatch(1);
-        Future<CursorManager.FetchResult> future;
         try {
-            future = executePool.submit(() -> {
-                try {
-                    return cursorMgr.fetch(cursorId, fetchSize);
-                } finally {
-                    workerFinished.countDown();
-                }
-            });
+            return runTimedWorker(
+                stmt, timeoutSeconds,
+                () -> cursorMgr.fetch(cursorId, fetchSize),
+                null,
+                null,
+                terminated -> {
+                    if (terminated) {
+                        cursorMgr.close(cursorId);
+                    } else {
+                        invalidateLane(connId, lane);
+                    }
+                });
         } catch (RejectedExecutionException e) {
             cursorMgr.close(cursorId);
             throw new SQLException(EXECUTOR_OVERLOADED_ERROR);
-        }
-        try {
-            return awaitTask(future, timeoutSeconds);
         } catch (TimeoutException e) {
-            future.cancel(true);
-            cancelStatementQuietly(stmt);
-            if (awaitWorkerTermination(workerFinished)) {
-                cursorMgr.close(cursorId);
-            } else {
-                switch (lane) {
-                    case METADATA, BULK -> retireSession(connId, lane);
-                    case PRIMARY -> poisonConnection(connId);
-                }
-            }
             throw new SQLTimeoutException("Query timed out after " + timeoutSeconds + "s");
         } catch (ExecutionException e) {
             Throwable cause = e.getCause();
@@ -1139,11 +1137,7 @@ public class Dispatcher {
         }
     }
 
-    private void handleFetchConnectionFailure(int connId, CursorManager.Lane lane,
-                                              SQLException error) {
-        if (!ConnectionManager.isConnectionFailure(error)) {
-            return;
-        }
+    private void invalidateLane(int connId, CursorManager.Lane lane) {
         switch (lane) {
             case METADATA, BULK -> retireSession(connId, lane);
             case PRIMARY -> poisonConnection(connId);
@@ -1164,22 +1158,6 @@ public class Dispatcher {
         }
     }
 
-    private static ExecutorService newExecutePool() {
-        ThreadPoolExecutor pool = new ThreadPoolExecutor(
-            MAX_CONCURRENT_JDBC_TASKS,
-            MAX_CONCURRENT_JDBC_TASKS,
-            60L,
-            TimeUnit.SECONDS,
-            new SynchronousQueue<>(),
-            runnable -> {
-                Thread thread = new Thread(runnable, "clutch-jdbc-execute");
-                thread.setDaemon(true);
-                return thread;
-            });
-        pool.allowCoreThreadTimeOut(true);
-        return pool;
-    }
-
     private String fetchFailureCategory(RunningStatement running, SQLException error) {
         if (running != null && running.cancelRequested()) {
             return "cancel";
@@ -1188,23 +1166,6 @@ public class Dispatcher {
             return "timeout";
         }
         return "fetch";
-    }
-
-    private int getFetchSize(Request req) {
-        if (!req.params.containsKey("fetch-size")) {
-            return DEFAULT_FETCH_SIZE;
-        }
-        Object value = req.params.get("fetch-size");
-        if (!(value instanceof Byte || value instanceof Short
-              || value instanceof Integer || value instanceof Long)) {
-            throw new IllegalArgumentException("Non-integer param: fetch-size");
-        }
-        long fetchSize = ((Number) value).longValue();
-        if (fetchSize < 1 || fetchSize > MAX_FETCH_SIZE) {
-            throw new IllegalArgumentException(
-                "fetch-size must be between 1 and " + MAX_FETCH_SIZE);
-        }
-        return (int) fetchSize;
     }
 
     /**
@@ -1223,17 +1184,6 @@ public class Dispatcher {
         return seconds;
     }
 
-    private boolean getBoolean(Request req, String key, boolean defaultValue) {
-        Object value = req.params.get(key);
-        if (value == null) {
-            return defaultValue;
-        }
-        if (value instanceof Boolean bool) {
-            return bool;
-        }
-        throw new IllegalArgumentException("Non-boolean param: " + key);
-    }
-
     private void cancelStatementQuietly(Statement stmt) {
         try {
             stmt.cancel();
@@ -1248,31 +1198,6 @@ public class Dispatcher {
             stmt.setQueryTimeout(timeoutSeconds);
         } catch (SQLFeatureNotSupportedException | AbstractMethodError ignored) {
             // Outer awaitTask timeout + cancelStatementQuietly still enforce the deadline.
-        }
-    }
-
-    private void setFetchSizeQuietly(Statement stmt, int fetchSize) {
-        try {
-            stmt.setFetchSize(fetchSize);
-        } catch (SQLException | UnsupportedOperationException | AbstractMethodError ignored) {
-            // Fetch size is an optional driver prefetch hint; ResultSet fetchSize runs too.
-        }
-    }
-
-    private void setFetchSizeQuietly(ResultSet rs, int fetchSize) {
-        try {
-            rs.setFetchSize(fetchSize);
-        } catch (SQLException | UnsupportedOperationException | AbstractMethodError ignored) {
-            // Fetch size is an optional driver hint; CursorManager still bounds rows per batch.
-        }
-    }
-
-    private void closeStatementQuietly(Statement stmt) {
-        try {
-            stmt.close();
-        } catch (Exception e) {
-            LOG.log(System.Logger.Level.WARNING,
-                "Failed to close JDBC statement during cleanup", e);
         }
     }
 }

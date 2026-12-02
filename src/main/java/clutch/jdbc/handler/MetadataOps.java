@@ -2,6 +2,7 @@ package clutch.jdbc.handler;
 
 import clutch.jdbc.ConnectionManager;
 import clutch.jdbc.CursorManager;
+import clutch.jdbc.JdbcSupport;
 import clutch.jdbc.model.Request;
 import clutch.jdbc.model.Response;
 
@@ -23,7 +24,17 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.stream.Collectors;
 
+import static clutch.jdbc.JdbcSupport.entryMap;
+import static clutch.jdbc.JdbcSupport.freeQuietly;
+import static clutch.jdbc.JdbcSupport.isOracle;
+import static clutch.jdbc.JdbcSupport.setFetchSizeQuietly;
+
 final class MetadataOps {
+
+    @FunctionalInterface
+    private interface RowMapper<T> {
+        T map(ResultSet rs) throws SQLException;
+    }
 
     static final Set<String> SUPPORTED_OPS = Set.of(
         "get-schemas", "set-current-schema", "get-tables", "search-tables",
@@ -73,7 +84,7 @@ final class MetadataOps {
     boolean runsOnBulkSession(Request req) throws SQLException {
         boolean listing = switch (req.op) {
             case "get-tables", "get-sequences", "get-procedures", "get-functions" -> true;
-            case "get-indexes", "get-triggers" -> getOptionalString(req, "table") == null;
+            case "get-indexes", "get-triggers" -> req.getOptionalString("table") == null;
             default -> false;
         };
         return listing && connMgr.usesBulkSession(req.getInt("conn-id"));
@@ -114,12 +125,12 @@ final class MetadataOps {
             case "get-indexes" -> getIndexes(req, lane);
             case "get-index-columns" -> getIndexColumns(req);
             case "get-sequences" -> getSequences(req, lane);
-            case "get-procedures" -> getProcedures(req, lane);
-            case "get-functions" -> getFunctions(req, lane);
+            case "get-procedures" -> getRoutines(req, lane, true);
+            case "get-functions" -> getRoutines(req, lane, false);
             case "get-procedure-params" -> getRoutineParams(req, true);
             case "get-function-params" -> getRoutineParams(req, false);
-            case "get-object-source" -> getObjectSource(req);
-            case "get-object-ddl" -> getObjectDdl(req);
+            case "get-object-source" -> getObjectText(req, false);
+            case "get-object-ddl" -> getObjectText(req, true);
             case "get-triggers" -> getTriggers(req, lane);
             default -> throw new IllegalArgumentException("Unknown metadata op: " + req.op);
         };
@@ -162,8 +173,7 @@ final class MetadataOps {
     }
 
     private Response getSchemas(Request req) throws SQLException {
-        int connId = req.getInt("conn-id");
-        DatabaseMetaData meta = connMgr.getMetadata(connId).getMetaData();
+        DatabaseMetaData meta = connMgr.getMetadata(req.getInt("conn-id")).getMetaData();
         List<String> schemas = new ArrayList<>();
         try (ResultSet rs = meta.getSchemas()) {
             while (rs.next()) {
@@ -192,8 +202,8 @@ final class MetadataOps {
 
     private Response getTables(Request req, CursorManager.Lane lane) throws SQLException {
         int connId = req.getInt("conn-id");
-        String catalog = getOptionalString(req, "catalog");
-        String schema = getOptionalString(req, "schema");
+        String catalog = req.getOptionalString("catalog");
+        String schema = req.getOptionalString("schema");
         Connection conn = sessionFor(lane, connId);
         return isOracle(conn)
             ? oracleTablesCursor(req.id, connId, conn, schema, lane)
@@ -247,17 +257,9 @@ final class MetadataOps {
         try {
             ps.setQueryTimeout(ORACLE_TABLES_TIMEOUT_SECONDS);
             setFetchSizeQuietly(ps, ORACLE_TABLES_FETCH_SIZE);
-            if (os.useUserTables()) {
-                ps.setString(1, os.owner());
-                ps.setString(2, os.owner());
-                ps.setString(3, os.owner());
-                ps.setString(4, os.owner());
-                ps.setString(5, os.owner());
-                ps.setString(6, os.owner());
-                ps.setString(7, os.owner());
-            } else {
-                ps.setString(1, os.owner());
-                ps.setString(2, os.owner());
+            int ownerBinds = os.useUserTables() ? 7 : 2;
+            for (int i = 1; i <= ownerBinds; i++) {
+                ps.setString(i, os.owner());
             }
             ResultSet rs = ps.executeQuery();
             setFetchSizeQuietly(rs, ORACLE_TABLES_FETCH_SIZE);
@@ -273,7 +275,7 @@ final class MetadataOps {
             return Response.ok(reqId, result);
         } catch (SQLException | RuntimeException e) {
             if (cursorId == null) {
-                closeStatementQuietly(ps);
+                JdbcSupport.closeQuietly(ps, null, null);
             } else {
                 cursorMgr.close(cursorId);
             }
@@ -310,24 +312,23 @@ final class MetadataOps {
     }
 
     private Response getColumns(Request req) throws SQLException {
-        int connId = req.getInt("conn-id");
-        String catalog = getOptionalString(req, "catalog");
-        String schema = getOptionalString(req, "schema");
+        Connection conn = connMgr.getMetadata(req.getInt("conn-id"));
+        String catalog = req.getOptionalString("catalog");
+        String schema = req.getOptionalString("schema");
         String table = req.getString("table");
-        Connection conn = connMgr.getMetadata(connId);
         List<Map<String, Object>> cols = isOracle(conn)
-            ? getOracleColumns(conn, schema, table, null)
+            ? getOracleColumns(conn, OracleSchema.of(currentOracleUser(conn), schema),
+                table, oraclePrefixPattern(null))
             : getJdbcMetadataColumns(conn, catalog, schema, table, null);
         return Response.ok(req.id, Map.of("columns", cols));
     }
 
     private Response searchTables(Request req) throws SQLException {
-        int connId = req.getInt("conn-id");
-        String catalog = getOptionalString(req, "catalog");
-        String schema = getOptionalString(req, "schema");
+        Connection conn = connMgr.getMetadata(req.getInt("conn-id"));
+        String catalog = req.getOptionalString("catalog");
+        String schema = req.getOptionalString("schema");
         String prefix = Objects.toString(req.params.get("prefix"), "");
-        String table = getOptionalString(req, "table");
-        Connection conn = connMgr.getMetadata(connId);
+        String table = req.getOptionalString("table");
         List<Map<String, Object>> tables = isOracle(conn)
             ? searchOracleTables(conn, schema, prefix, table)
             : searchJdbcMetadataTables(conn, catalog, schema, prefix);
@@ -363,9 +364,10 @@ final class MetadataOps {
                                                           String table)
             throws SQLException {
         OracleSchema os = OracleSchema.of(currentOracleUser(conn), schema);
-        String pattern = ((prefix == null || prefix.isBlank()) ? "" : prefix)
-            .toUpperCase(Locale.ROOT) + "%";
+        String owner = os.owner();
+        String pattern = oraclePrefixPattern(prefix);
         String sql;
+        String[] params;
         if (table != null) {
             sql = os.useUserTables() ? """
                 SELECT table_name AS object_name, 'TABLE' AS object_type, ? AS owner, NULL AS source_owner
@@ -374,6 +376,7 @@ final class MetadataOps {
                 SELECT table_name AS object_name, 'TABLE' AS object_type, owner, owner AS source_owner
                 FROM all_tables WHERE owner = ? AND table_name = ?
                 """;
+            params = new String[]{owner, table};
         } else if (os.useUserTables()) {
             sql = """
                 SELECT object_name, object_type, owner, source_owner, source_rank
@@ -408,6 +411,14 @@ final class MetadataOps {
                 )
                 ORDER BY source_rank, object_name
                 """.formatted(ORACLE_SYSTEM_OWNERS_SQL, ORACLE_SYSTEM_OWNERS_SQL);
+            params = new String[]{
+                owner, owner, pattern,
+                owner, owner, pattern,
+                owner, pattern,
+                owner, pattern,
+                owner, pattern,
+                pattern
+            };
         } else {
             sql = """
                 SELECT object_name, object_type, owner, owner AS source_owner
@@ -430,60 +441,36 @@ final class MetadataOps {
                 )
                 ORDER BY object_name, source_rank
                 """;
+            params = new String[]{
+                owner, pattern,
+                owner, pattern,
+                owner, pattern,
+                pattern
+            };
         }
         LinkedHashMap<String, Map<String, Object>> tablesByName = new LinkedHashMap<>();
-        try (PreparedStatement ps = prepareOracleStatement(conn, sql)) {
-            if (table != null) {
-                ps.setString(1, os.owner());
-                ps.setString(2, table);
-            } else if (os.useUserTables()) {
-                ps.setString(1, os.owner());
-                ps.setString(2, os.owner());
-                ps.setString(3, pattern);
-                ps.setString(4, os.owner());
-                ps.setString(5, os.owner());
-                ps.setString(6, pattern);
-                ps.setString(7, os.owner());
-                ps.setString(8, pattern);
-                ps.setString(9, os.owner());
-                ps.setString(10, pattern);
-                ps.setString(11, os.owner());
-                ps.setString(12, pattern);
-                ps.setString(13, pattern);
-            } else {
-                ps.setString(1, os.owner());
-                ps.setString(2, pattern);
-                ps.setString(3, os.owner());
-                ps.setString(4, pattern);
-                ps.setString(5, os.owner());
-                ps.setString(6, pattern);
-                ps.setString(7, pattern);
-            }
-            try (ResultSet rs = ps.executeQuery()) {
-                while (rs.next()) {
-                    String name = rs.getString("object_name");
-                    String owner = Objects.toString(rs.getString("owner"), "");
-                    String objectType = rs.getString("object_type");
-                    String sourceOwner = Objects.toString(rs.getString("source_owner"), owner);
-                    tablesByName.putIfAbsent(name, Map.of(
-                        "name", name,
-                        "type", objectType,
-                        "schema", owner,
-                        "source-schema", sourceOwner
-                    ));
-                }
-            }
+        for (Map<String, Object> row : queryOracleList(conn, sql, rs -> {
+            String name = rs.getString("object_name");
+            String rowOwner = Objects.toString(rs.getString("owner"), "");
+            String sourceOwner = Objects.toString(rs.getString("source_owner"), rowOwner);
+            return Map.<String, Object>of(
+                "name", name,
+                "type", rs.getString("object_type"),
+                "schema", rowOwner,
+                "source-schema", sourceOwner
+            );
+        }, params)) {
+            tablesByName.putIfAbsent((String) row.get("name"), row);
         }
         return new ArrayList<>(tablesByName.values());
     }
 
     private Response searchColumns(Request req) throws SQLException {
-        int connId = req.getInt("conn-id");
-        String catalog = getOptionalString(req, "catalog");
-        String schema = getOptionalString(req, "schema");
+        Connection conn = connMgr.getMetadata(req.getInt("conn-id"));
+        String catalog = req.getOptionalString("catalog");
+        String schema = req.getOptionalString("schema");
         String table = req.getString("table");
         String prefix = Objects.toString(req.params.get("prefix"), "");
-        Connection conn = connMgr.getMetadata(connId);
         List<Map<String, Object>> cols = isOracle(conn)
             ? searchOracleColumns(conn, schema, table, prefix)
             : getJdbcMetadataColumns(conn, catalog, schema, table, prefix);
@@ -493,14 +480,12 @@ final class MetadataOps {
     private List<Map<String, Object>> searchOracleColumns(Connection conn, String schema,
                                                           String table, String prefix)
             throws SQLException {
-        List<Map<String, Object>> cols = getOracleColumns(conn, schema, table, prefix);
         OracleSchema os = OracleSchema.of(currentOracleUser(conn), schema);
-        String columnPattern = ((prefix == null || prefix.isBlank()) ? "" : prefix)
-            .toUpperCase(Locale.ROOT) + "%";
+        String columnPattern = oraclePrefixPattern(prefix);
+        List<Map<String, Object>> cols = getOracleColumns(conn, os, table, columnPattern);
         if (!cols.isEmpty() || !os.useUserTables()) {
             return cols;
         }
-
         OracleObject target = resolveOracleSynonym(conn, table);
         if (target != null) {
             cols = getOracleColumnsByOwner(conn, target.owner(), target.name(), columnPattern);
@@ -508,8 +493,7 @@ final class MetadataOps {
                 return cols;
             }
         }
-
-        return searchOracleAccessibleColumns(conn, table, prefix);
+        return searchOracleAccessibleColumns(conn, table, columnPattern);
     }
 
     private List<Map<String, Object>> getJdbcMetadataColumns(Connection conn, String catalog, String schema,
@@ -523,104 +507,64 @@ final class MetadataOps {
                 if (!matchesRequestedCatalog(conn, rs, catalog, "TABLE_CAT", "TABLE_SCHEM")) {
                     continue;
                 }
-                String name = rs.getString("COLUMN_NAME");
-                String type = rs.getString("TYPE_NAME");
-                boolean nullable = rs.getInt("NULLABLE") != DatabaseMetaData.columnNoNulls;
-                String defaultValue = rs.getString("COLUMN_DEF");
-                int position = rs.getInt("ORDINAL_POSITION");
-                cols.add(columnMap(name, type, nullable, defaultValue, position));
+                cols.add(columnMap(
+                    rs.getString("COLUMN_NAME"),
+                    rs.getString("TYPE_NAME"),
+                    rs.getInt("NULLABLE") != DatabaseMetaData.columnNoNulls,
+                    rs.getString("COLUMN_DEF"),
+                    rs.getInt("ORDINAL_POSITION")));
             }
         }
         return cols;
     }
 
-    private List<Map<String, Object>> getOracleColumns(Connection conn, String schema,
-                                                       String table, String prefix)
+    private List<Map<String, Object>> getOracleColumns(Connection conn, OracleSchema os,
+                                                       String table, String columnPattern)
             throws SQLException {
-        OracleSchema os = OracleSchema.of(currentOracleUser(conn), schema);
-        String columnPattern = ((prefix == null || prefix.isBlank()) ? "" : prefix)
-            .toUpperCase(Locale.ROOT) + "%";
-        return os.useUserTables()
-            ? getOracleUserColumns(conn, table, columnPattern)
-            : getOracleColumnsByOwner(conn, os.owner(), table, columnPattern);
-    }
-
-    private List<Map<String, Object>> getOracleUserColumns(Connection conn, String table,
-                                                           String columnPattern)
-            throws SQLException {
-        String sql = """
-            SELECT column_name, data_type, nullable, data_default, column_id
-            FROM user_tab_columns
-            WHERE table_name = ?
-              AND column_name LIKE ?
-            ORDER BY column_id
-            """;
-        List<Map<String, Object>> cols = new ArrayList<>();
-        try (PreparedStatement ps = prepareOracleStatement(conn, sql)) {
-            ps.setString(1, table.toUpperCase(Locale.ROOT));
-            ps.setString(2, columnPattern);
-            try (ResultSet rs = ps.executeQuery()) {
-                while (rs.next()) {
-                    cols.add(oracleColumnRow(rs));
-                }
-            }
+        if (os.useUserTables()) {
+            return queryOracleList(conn, """
+                SELECT column_name, data_type, nullable, data_default, column_id
+                FROM user_tab_columns
+                WHERE table_name = ?
+                  AND column_name LIKE ?
+                ORDER BY column_id
+                """, this::oracleColumnRow, upper(table), columnPattern);
         }
-        return cols;
+        return getOracleColumnsByOwner(conn, os.owner(), table, columnPattern);
     }
 
     private List<Map<String, Object>> getOracleColumnsByOwner(Connection conn, String owner,
                                                               String table, String columnPattern)
             throws SQLException {
-        String sql = """
+        return queryOracleList(conn, """
             SELECT column_name, data_type, nullable, data_default, column_id
             FROM all_tab_columns
             WHERE owner = ?
               AND table_name = ?
               AND column_name LIKE ?
             ORDER BY column_id
-            """;
-        List<Map<String, Object>> cols = new ArrayList<>();
-        try (PreparedStatement ps = prepareOracleStatement(conn, sql)) {
-            ps.setString(1, owner.toUpperCase(Locale.ROOT));
-            ps.setString(2, table.toUpperCase(Locale.ROOT));
-            ps.setString(3, columnPattern);
-            try (ResultSet rs = ps.executeQuery()) {
-                while (rs.next()) {
-                    cols.add(oracleColumnRow(rs));
-                }
-            }
-        }
-        return cols;
+            """, this::oracleColumnRow, upper(owner), upper(table), columnPattern);
     }
 
     private List<Map<String, Object>> searchOracleAccessibleColumns(Connection conn, String table,
-                                                                    String prefix)
+                                                                    String columnPattern)
             throws SQLException {
-        String columnPattern = ((prefix == null || prefix.isBlank()) ? "" : prefix)
-            .toUpperCase(Locale.ROOT) + "%";
-        String sql = """
+        LinkedHashMap<String, Map<String, Object>> colsByName = new LinkedHashMap<>();
+        for (Map<String, Object> column : queryOracleList(conn, """
             SELECT column_name, data_type, nullable, data_default, column_id
             FROM all_tab_columns
             WHERE table_name = ?
               AND column_name LIKE ?
             ORDER BY owner, column_id
-            """;
-        LinkedHashMap<String, Map<String, Object>> colsByName = new LinkedHashMap<>();
-        try (PreparedStatement ps = prepareOracleStatement(conn, sql)) {
-            ps.setString(1, table.toUpperCase(Locale.ROOT));
-            ps.setString(2, columnPattern);
-            try (ResultSet rs = ps.executeQuery()) {
-                while (rs.next()) {
-                    Map<String, Object> column = oracleColumnRow(rs);
-                    colsByName.putIfAbsent((String) column.get("name"), column);
-                }
-            }
+            """, this::oracleColumnRow, upper(table), columnPattern)) {
+            colsByName.putIfAbsent((String) column.get("name"), column);
         }
         return new ArrayList<>(colsByName.values());
     }
 
     private OracleObject resolveOracleSynonym(Connection conn, String name) throws SQLException {
-        String sql = """
+        String upperName = upper(name);
+        List<OracleObject> targets = queryOracleList(conn, """
             SELECT table_owner, table_name
             FROM user_synonyms
             WHERE synonym_name = ?
@@ -629,49 +573,35 @@ final class MetadataOps {
             FROM all_synonyms
             WHERE owner = 'PUBLIC'
               AND synonym_name = ?
-            """;
-        try (PreparedStatement ps = prepareOracleStatement(conn, sql)) {
-            ps.setString(1, name.toUpperCase(Locale.ROOT));
-            ps.setString(2, name.toUpperCase(Locale.ROOT));
-            try (ResultSet rs = ps.executeQuery()) {
-                if (rs.next()) {
-                    return new OracleObject(rs.getString("table_owner"),
-                        rs.getString("table_name"));
-                }
-            }
-        }
-        return null;
+            """, rs -> new OracleObject(rs.getString("table_owner"), rs.getString("table_name")),
+            upperName, upperName);
+        return targets.isEmpty() ? null : targets.get(0);
     }
 
     private Map<String, Object> oracleColumnRow(ResultSet rs) throws SQLException {
-        String name = rs.getString("column_name");
-        String type = rs.getString("data_type");
-        boolean nullable = !"N".equalsIgnoreCase(rs.getString("nullable"));
-        String defaultValue = rs.getString("data_default");
-        int position = rs.getInt("column_id");
-        return columnMap(name, type, nullable, defaultValue, position);
+        return columnMap(
+            rs.getString("column_name"),
+            rs.getString("data_type"),
+            !"N".equalsIgnoreCase(rs.getString("nullable")),
+            rs.getString("data_default"),
+            rs.getInt("column_id"));
     }
 
     private Map<String, Object> columnMap(String name, String type, boolean nullable,
                                           String defaultValue, int position) {
-        Map<String, Object> column = new LinkedHashMap<>(Map.of(
+        return entryMap(
             "name", name,
             "type", type,
             "nullable", nullable,
-            "position", position
-        ));
-        if (defaultValue != null) {
-            column.put("default", defaultValue);
-        }
-        return column;
+            "position", position,
+            "default", defaultValue);
     }
 
     private Response getPrimaryKeys(Request req) throws SQLException {
-        int connId = req.getInt("conn-id");
-        String catalog = getOptionalString(req, "catalog");
-        String schema = getOptionalString(req, "schema");
+        Connection conn = connMgr.getMetadata(req.getInt("conn-id"));
+        String catalog = req.getOptionalString("catalog");
+        String schema = req.getOptionalString("schema");
         String table = req.getString("table");
-        Connection conn = connMgr.getMetadata(connId);
         List<String> pks = isOracle(conn)
             ? getOraclePrimaryKeys(conn, schema, table)
             : getJdbcMetadataPrimaryKeys(conn, catalog, schema, table);
@@ -694,60 +624,36 @@ final class MetadataOps {
             }
         }
         rows.sort(Comparator.comparingInt(PkColumn::keySeq).thenComparingInt(PkColumn::order));
-        List<String> pks = new ArrayList<>(rows.size());
-        for (PkColumn row : rows) {
-            pks.add(row.columnName());
-        }
-        return pks;
+        return rows.stream().map(PkColumn::columnName).toList();
     }
 
     private List<String> getOraclePrimaryKeys(Connection conn, String schema, String table)
             throws SQLException {
         OracleSchema os = OracleSchema.of(currentOracleUser(conn), schema);
-        String sql;
-        if (os.useUserTables()) {
-            sql = """
-                SELECT ucc.column_name
-                FROM user_constraints uc
-                JOIN user_cons_columns ucc ON uc.constraint_name = ucc.constraint_name
-                WHERE uc.constraint_type = 'P'
-                  AND uc.table_name = ?
-                ORDER BY ucc.position
-                """;
-        } else {
-            sql = """
-                SELECT acc.column_name
-                FROM all_constraints ac
-                JOIN all_cons_columns acc ON ac.constraint_name = acc.constraint_name
-                                         AND ac.owner = acc.owner
-                WHERE ac.constraint_type = 'P'
-                  AND ac.owner = ?
-                  AND ac.table_name = ?
-                ORDER BY acc.position
-                """;
-        }
-        List<String> pks = new ArrayList<>();
-        try (PreparedStatement ps = prepareOracleStatement(conn, sql)) {
-            int i = 1;
-            if (!os.useUserTables()) {
-                ps.setString(i++, os.owner());
-            }
-            ps.setString(i, table.toUpperCase(Locale.ROOT));
-            try (ResultSet rs = ps.executeQuery()) {
-                while (rs.next()) {
-                    pks.add(rs.getString("column_name"));
-                }
-            }
-        }
-        return pks;
+        return queryOracle(conn, os, """
+            SELECT ucc.column_name
+            FROM user_constraints uc
+            JOIN user_cons_columns ucc ON uc.constraint_name = ucc.constraint_name
+            WHERE uc.constraint_type = 'P'
+              AND uc.table_name = ?
+            ORDER BY ucc.position
+            """, """
+            SELECT acc.column_name
+            FROM all_constraints ac
+            JOIN all_cons_columns acc ON ac.constraint_name = acc.constraint_name
+                                     AND ac.owner = acc.owner
+            WHERE ac.constraint_type = 'P'
+              AND ac.owner = ?
+              AND ac.table_name = ?
+            ORDER BY acc.position
+            """, rs -> rs.getString("column_name"), upper(table));
     }
 
     private Response getForeignKeys(Request req) throws SQLException {
-        int connId = req.getInt("conn-id");
-        String catalog = getOptionalString(req, "catalog");
-        String schema = getOptionalString(req, "schema");
+        Connection conn = connMgr.getMetadata(req.getInt("conn-id"));
+        String catalog = req.getOptionalString("catalog");
+        String schema = req.getOptionalString("schema");
         String table = req.getString("table");
-        Connection conn = connMgr.getMetadata(connId);
         List<Map<String, Object>> fks = isOracle(conn)
             ? getOracleForeignKeys(conn, schema, table)
             : getJdbcMetadataForeignKeys(conn, catalog, schema, table);
@@ -802,11 +708,10 @@ final class MetadataOps {
     }
 
     private Response getReferencingKeys(Request req) throws SQLException {
-        int connId = req.getInt("conn-id");
-        String catalog = getOptionalString(req, "catalog");
-        String schema = getOptionalString(req, "schema");
+        Connection conn = connMgr.getMetadata(req.getInt("conn-id"));
+        String catalog = req.getOptionalString("catalog");
+        String schema = req.getOptionalString("schema");
         String table = req.getString("table");
-        Connection conn = connMgr.getMetadata(connId);
         List<Map<String, Object>> keys = isOracle(conn)
             ? getOracleReferencingKeys(conn, schema, table)
             : getJdbcMetadataReferencingKeys(conn, catalog, schema, table);
@@ -836,11 +741,10 @@ final class MetadataOps {
     }
 
     private Response getReferencingObjects(Request req) throws SQLException {
-        int connId = req.getInt("conn-id");
-        String catalog = getOptionalString(req, "catalog");
-        String schema = getOptionalString(req, "schema");
+        Connection conn = connMgr.getMetadata(req.getInt("conn-id"));
+        String catalog = req.getOptionalString("catalog");
+        String schema = req.getOptionalString("schema");
         String table = req.getString("table");
-        Connection conn = connMgr.getMetadata(connId);
         List<Map<String, Object>> objects = isOracle(conn)
             ? getOracleReferencingObjects(conn, schema, table)
             : getJdbcMetadataReferencingObjects(conn, catalog, schema, table);
@@ -858,14 +762,11 @@ final class MetadataOps {
                     continue;
                 }
                 String name = rs.getString("FKTABLE_NAME");
-                if (name == null
-                    || !seen.add(Objects.toString(rs.getString("FKTABLE_SCHEM"), "") + "\u0000" + name)) {
+                String fkSchema = Objects.toString(rs.getString("FKTABLE_SCHEM"), "");
+                if (name == null || !seen.add(fkSchema + "\u0000" + name)) {
                     continue;
                 }
-                objects.add(Map.of(
-                    "name", name,
-                    "schema", Objects.toString(rs.getString("FKTABLE_SCHEM"), "")
-                ));
+                objects.add(Map.of("name", name, "schema", fkSchema));
             }
         }
         return objects;
@@ -874,192 +775,122 @@ final class MetadataOps {
     private List<Map<String, Object>> getOracleForeignKeys(Connection conn, String schema, String table)
             throws SQLException {
         OracleSchema os = OracleSchema.of(currentOracleUser(conn), schema);
-        String sql;
-        if (os.useUserTables()) {
-            sql = """
-                SELECT ucc.column_name AS fk_column,
-                       rucc.table_name AS pk_table,
-                       rucc.owner AS pk_schema,
-                       rucc.column_name AS pk_column,
-                       uc.constraint_name AS fk_name
-                FROM user_constraints uc
-                JOIN user_cons_columns ucc ON uc.constraint_name = ucc.constraint_name
-                JOIN all_cons_columns rucc ON uc.r_constraint_name = rucc.constraint_name
-                                          AND uc.r_owner = rucc.owner
-                                          AND ucc.position = rucc.position
-                WHERE uc.constraint_type = 'R'
-                  AND uc.table_name = ?
-                ORDER BY uc.constraint_name, ucc.position
-                """;
-        } else {
-            sql = """
-                SELECT acc.column_name AS fk_column,
-                       rucc.table_name AS pk_table,
-                       rucc.owner AS pk_schema,
-                       rucc.column_name AS pk_column,
-                       ac.constraint_name AS fk_name
-                FROM all_constraints ac
-                JOIN all_cons_columns acc ON ac.constraint_name = acc.constraint_name
-                                         AND ac.owner = acc.owner
-                JOIN all_cons_columns rucc ON ac.r_constraint_name = rucc.constraint_name
-                                          AND ac.r_owner = rucc.owner
-                                          AND acc.position = rucc.position
-                WHERE ac.constraint_type = 'R'
-                  AND ac.owner = ?
-                  AND ac.table_name = ?
-                ORDER BY ac.constraint_name, acc.position
-                """;
-        }
-        List<Map<String, Object>> fks = new ArrayList<>();
-        try (PreparedStatement ps = prepareOracleStatement(conn, sql)) {
-            int i = 1;
-            if (!os.useUserTables()) {
-                ps.setString(i++, os.owner());
-            }
-            ps.setString(i, table.toUpperCase(Locale.ROOT));
-            try (ResultSet rs = ps.executeQuery()) {
-                while (rs.next()) {
-                    fks.add(Map.of(
-                        "fk-column", rs.getString("fk_column"),
-                        "pk-table", rs.getString("pk_table"),
-                        "pk-schema", Objects.toString(rs.getString("pk_schema"), ""),
-                        "pk-column", rs.getString("pk_column"),
-                        "fk-name", rs.getString("fk_name")
-                    ));
-                }
-            }
-        }
-        return fks;
+        return queryOracle(conn, os, """
+            SELECT ucc.column_name AS fk_column,
+                   rucc.table_name AS pk_table,
+                   rucc.owner AS pk_schema,
+                   rucc.column_name AS pk_column,
+                   uc.constraint_name AS fk_name
+            FROM user_constraints uc
+            JOIN user_cons_columns ucc ON uc.constraint_name = ucc.constraint_name
+            JOIN all_cons_columns rucc ON uc.r_constraint_name = rucc.constraint_name
+                                      AND uc.r_owner = rucc.owner
+                                      AND ucc.position = rucc.position
+            WHERE uc.constraint_type = 'R'
+              AND uc.table_name = ?
+            ORDER BY uc.constraint_name, ucc.position
+            """, """
+            SELECT acc.column_name AS fk_column,
+                   rucc.table_name AS pk_table,
+                   rucc.owner AS pk_schema,
+                   rucc.column_name AS pk_column,
+                   ac.constraint_name AS fk_name
+            FROM all_constraints ac
+            JOIN all_cons_columns acc ON ac.constraint_name = acc.constraint_name
+                                     AND ac.owner = acc.owner
+            JOIN all_cons_columns rucc ON ac.r_constraint_name = rucc.constraint_name
+                                      AND ac.r_owner = rucc.owner
+                                      AND acc.position = rucc.position
+            WHERE ac.constraint_type = 'R'
+              AND ac.owner = ?
+              AND ac.table_name = ?
+            ORDER BY ac.constraint_name, acc.position
+            """, rs -> Map.of(
+                "fk-column", rs.getString("fk_column"),
+                "pk-table", rs.getString("pk_table"),
+                "pk-schema", Objects.toString(rs.getString("pk_schema"), ""),
+                "pk-column", rs.getString("pk_column"),
+                "fk-name", rs.getString("fk_name")
+            ), upper(table));
     }
 
     private List<Map<String, Object>> getOracleReferencingKeys(Connection conn, String schema, String table)
             throws SQLException {
         OracleSchema os = OracleSchema.of(currentOracleUser(conn), schema);
-        String sql = """
-                SELECT ac.table_name AS fk_table,
-                       ac.owner AS fk_schema,
-                       acc.column_name AS fk_column,
-                       ucc.column_name AS pk_column,
-                       ac.constraint_name AS fk_name
-                FROM all_constraints uc
-                JOIN all_constraints ac ON ac.r_constraint_name = uc.constraint_name
-                                       AND ac.r_owner = uc.owner
-                JOIN all_cons_columns acc ON acc.owner = ac.owner
-                                         AND acc.constraint_name = ac.constraint_name
-                JOIN all_cons_columns ucc ON ucc.owner = uc.owner
-                                         AND ucc.constraint_name = uc.constraint_name
-                                         AND ucc.position = acc.position
-                WHERE uc.owner = ?
-                  AND uc.constraint_type IN ('P', 'U')
-                  AND uc.table_name = ?
-                  AND ac.constraint_type = 'R'
-                ORDER BY ac.owner, ac.table_name, ac.constraint_name, acc.position
-                """;
-        List<Map<String, Object>> keys = new ArrayList<>();
-        try (PreparedStatement ps = prepareOracleStatement(conn, sql)) {
-            ps.setString(1, os.owner());
-            ps.setString(2, table);
-            try (ResultSet rs = ps.executeQuery()) {
-                while (rs.next()) {
-                    keys.add(Map.of(
-                        "fk-table", rs.getString("fk_table"),
-                        "fk-schema", Objects.toString(rs.getString("fk_schema"), ""),
-                        "fk-column", rs.getString("fk_column"),
-                        "pk-column", rs.getString("pk_column"),
-                        "fk-name", rs.getString("fk_name")
-                    ));
-                }
-            }
-        }
-        return keys;
+        return queryOracleList(conn, """
+            SELECT ac.table_name AS fk_table,
+                   ac.owner AS fk_schema,
+                   acc.column_name AS fk_column,
+                   ucc.column_name AS pk_column,
+                   ac.constraint_name AS fk_name
+            FROM all_constraints uc
+            JOIN all_constraints ac ON ac.r_constraint_name = uc.constraint_name
+                                   AND ac.r_owner = uc.owner
+            JOIN all_cons_columns acc ON acc.owner = ac.owner
+                                     AND acc.constraint_name = ac.constraint_name
+            JOIN all_cons_columns ucc ON ucc.owner = uc.owner
+                                     AND ucc.constraint_name = uc.constraint_name
+                                     AND ucc.position = acc.position
+            WHERE uc.owner = ?
+              AND uc.constraint_type IN ('P', 'U')
+              AND uc.table_name = ?
+              AND ac.constraint_type = 'R'
+            ORDER BY ac.owner, ac.table_name, ac.constraint_name, acc.position
+            """, rs -> Map.of(
+                "fk-table", rs.getString("fk_table"),
+                "fk-schema", Objects.toString(rs.getString("fk_schema"), ""),
+                "fk-column", rs.getString("fk_column"),
+                "pk-column", rs.getString("pk_column"),
+                "fk-name", rs.getString("fk_name")
+            ), os.owner(), table);
     }
 
     private List<Map<String, Object>> getOracleReferencingObjects(Connection conn, String schema, String table)
             throws SQLException {
         OracleSchema os = OracleSchema.of(currentOracleUser(conn), schema);
-        String sql;
-        if (os.useUserTables()) {
-            sql = """
-                SELECT DISTINCT ac.table_name AS name,
-                                USER AS schema
-                FROM user_constraints uc
-                JOIN user_constraints ac
-                  ON ac.r_constraint_name = uc.constraint_name
-                WHERE uc.constraint_type IN ('P', 'U')
-                  AND uc.table_name = ?
-                  AND ac.constraint_type = 'R'
-                ORDER BY ac.table_name
-                """;
-        } else {
-            sql = """
-                SELECT DISTINCT ac.table_name AS name,
-                                ac.owner AS schema
-                FROM all_constraints uc
-                JOIN all_constraints ac
-                  ON ac.r_constraint_name = uc.constraint_name
-                 AND ac.r_owner = uc.owner
-                WHERE uc.owner = ?
-                  AND uc.constraint_type IN ('P', 'U')
-                  AND uc.table_name = ?
-                  AND ac.owner = ?
-                  AND ac.constraint_type = 'R'
-                ORDER BY ac.owner, ac.table_name
-                """;
-        }
-        List<Map<String, Object>> objects = new ArrayList<>();
-        try (PreparedStatement ps = prepareOracleStatement(conn, sql)) {
-            int i = 1;
-            if (!os.useUserTables()) {
-                ps.setString(i++, os.owner());
-            }
-            ps.setString(i, table.toUpperCase(Locale.ROOT));
-            if (!os.useUserTables()) {
-                ps.setString(++i, os.owner());
-            }
-            try (ResultSet rs = ps.executeQuery()) {
-                while (rs.next()) {
-                    objects.add(Map.of(
-                        "name", rs.getString("name"),
-                        "schema", Objects.toString(rs.getString("schema"), "")
-                    ));
-                }
-            }
-        }
-        return objects;
+        String upperTable = upper(table);
+        String sql = os.useUserTables() ? """
+            SELECT DISTINCT ac.table_name AS name,
+                            USER AS schema
+            FROM user_constraints uc
+            JOIN user_constraints ac
+              ON ac.r_constraint_name = uc.constraint_name
+            WHERE uc.constraint_type IN ('P', 'U')
+              AND uc.table_name = ?
+              AND ac.constraint_type = 'R'
+            ORDER BY ac.table_name
+            """ : """
+            SELECT DISTINCT ac.table_name AS name,
+                            ac.owner AS schema
+            FROM all_constraints uc
+            JOIN all_constraints ac
+              ON ac.r_constraint_name = uc.constraint_name
+             AND ac.r_owner = uc.owner
+            WHERE uc.owner = ?
+              AND uc.constraint_type IN ('P', 'U')
+              AND uc.table_name = ?
+              AND ac.owner = ?
+              AND ac.constraint_type = 'R'
+            ORDER BY ac.owner, ac.table_name
+            """;
+        String[] params = os.useUserTables()
+            ? new String[]{upperTable}
+            : new String[]{os.owner(), upperTable, os.owner()};
+        return queryOracleList(conn, sql, rs -> Map.of(
+            "name", rs.getString("name"),
+            "schema", Objects.toString(rs.getString("schema"), "")
+        ), params);
     }
 
     private Response getIndexes(Request req, CursorManager.Lane lane) throws SQLException {
-        int connId = req.getInt("conn-id");
-        String catalog = getOptionalString(req, "catalog");
-        String schema = getOptionalString(req, "schema");
-        String table = getOptionalString(req, "table");
-        Connection conn = sessionFor(lane, connId);
+        Connection conn = sessionFor(lane, req.getInt("conn-id"));
+        String catalog = req.getOptionalString("catalog");
+        String schema = req.getOptionalString("schema");
+        String table = req.getOptionalString("table");
         List<Map<String, Object>> indexes = isOracle(conn)
             ? getOracleIndexes(conn, schema, table)
             : getJdbcIndexes(conn, catalog, schema, table);
         return Response.ok(req.id, Map.of("indexes", indexes));
-    }
-
-    private List<Map<String, Object>> getJdbcMetadataTables(Connection conn, String catalog, String schema)
-            throws SQLException {
-        String[] types = {"TABLE", "VIEW", "SYNONYM"};
-        DatabaseMetaData meta = conn.getMetaData();
-        List<Map<String, Object>> tables = new ArrayList<>();
-        try (ResultSet rs = meta.getTables(catalog, schema, "%", types)) {
-            while (rs.next()) {
-                if (!matchesRequestedCatalog(conn, rs, catalog, "TABLE_CAT", "TABLE_SCHEM")) {
-                    continue;
-                }
-                String tableSchema = Objects.toString(rs.getString("TABLE_SCHEM"), "");
-                tables.add(entryMap(
-                    "name", rs.getString("TABLE_NAME"),
-                    "type", rs.getString("TABLE_TYPE"),
-                    "schema", tableSchema,
-                    "source-schema", tableSchema
-                ));
-            }
-        }
-        return tables;
     }
 
     private boolean matchesRequestedCatalog(Connection conn, ResultSet rs, String requestedCatalog,
@@ -1110,48 +941,28 @@ final class MetadataOps {
     private List<Map<String, Object>> getOracleIndexes(Connection conn, String schema, String table)
             throws SQLException {
         OracleSchema os = OracleSchema.of(currentOracleUser(conn), schema);
-        String sql;
-        if (os.useUserTables()) {
-            sql = """
-                SELECT index_name, table_name, uniqueness
-                FROM user_indexes
-                WHERE index_type IN ('NORMAL', 'BITMAP', 'FUNCTION-BASED NORMAL')
-                  AND (? IS NULL OR table_name = ?)
-                ORDER BY table_name, index_name
-                """;
-        } else {
-            sql = """
-                SELECT index_name, table_name, uniqueness, owner
-                FROM all_indexes
-                WHERE owner = ?
-                  AND index_type IN ('NORMAL', 'BITMAP', 'FUNCTION-BASED NORMAL')
-                  AND (? IS NULL OR table_name = ?)
-                ORDER BY table_name, index_name
-                """;
-        }
-        List<Map<String, Object>> indexes = new ArrayList<>();
-        try (PreparedStatement ps = prepareOracleStatement(conn, sql)) {
-            int i = 1;
-            if (!os.useUserTables()) {
-                ps.setString(i++, os.owner());
-            }
-            String tableName = table == null ? null : table.toUpperCase(Locale.ROOT);
-            ps.setString(i++, tableName);
-            ps.setString(i, tableName);
-            try (ResultSet rs = ps.executeQuery()) {
-                while (rs.next()) {
-                    indexes.add(entryMap(
-                        "name", rs.getString("index_name"),
-                        "type", "INDEX",
-                        "schema", os.owner(),
-                        "source-schema", os.owner(),
-                        "table", rs.getString("table_name"),
-                        "unique", "UNIQUE".equalsIgnoreCase(rs.getString("uniqueness"))
-                    ));
-                }
-            }
-        }
-        return indexes;
+        String tableName = upper(table);
+        return queryOracle(conn, os, """
+            SELECT index_name, table_name, uniqueness
+            FROM user_indexes
+            WHERE index_type IN ('NORMAL', 'BITMAP', 'FUNCTION-BASED NORMAL')
+              AND (? IS NULL OR table_name = ?)
+            ORDER BY table_name, index_name
+            """, """
+            SELECT index_name, table_name, uniqueness, owner
+            FROM all_indexes
+            WHERE owner = ?
+              AND index_type IN ('NORMAL', 'BITMAP', 'FUNCTION-BASED NORMAL')
+              AND (? IS NULL OR table_name = ?)
+            ORDER BY table_name, index_name
+            """, rs -> entryMap(
+                "name", rs.getString("index_name"),
+                "type", "INDEX",
+                "schema", os.owner(),
+                "source-schema", os.owner(),
+                "table", rs.getString("table_name"),
+                "unique", "UNIQUE".equalsIgnoreCase(rs.getString("uniqueness"))
+            ), tableName, tableName);
     }
 
     private List<Map<String, Object>> getJdbcIndexes(Connection conn, String catalog,
@@ -1160,12 +971,22 @@ final class MetadataOps {
         DatabaseMetaData meta = conn.getMetaData();
         List<Map<String, Object>> indexes = new ArrayList<>();
         Set<String> seen = new LinkedHashSet<>();
-        List<String> tables = table == null
-            ? getJdbcMetadataTables(conn, catalog, schema).stream()
-                .filter(entry -> "TABLE".equalsIgnoreCase(Objects.toString(entry.get("type"), "")))
-                .map(entry -> Objects.toString(entry.get("name"), ""))
-                .toList()
-            : List.of(table);
+        List<String> tables;
+        if (table != null) {
+            tables = List.of(table);
+        } else {
+            tables = new ArrayList<>();
+            try (ResultSet rs = meta.getTables(catalog, schema, "%", new String[]{"TABLE"})) {
+                while (rs.next()) {
+                    if (!matchesRequestedCatalog(conn, rs, catalog, "TABLE_CAT", "TABLE_SCHEM")) {
+                        continue;
+                    }
+                    if ("TABLE".equalsIgnoreCase(Objects.toString(rs.getString("TABLE_TYPE"), ""))) {
+                        tables.add(Objects.toString(rs.getString("TABLE_NAME"), ""));
+                    }
+                }
+            }
+        }
         for (String tableName : tables) {
             try (ResultSet rs = meta.getIndexInfo(catalog, schema, tableName, false, true)) {
                 while (rs.next()) {
@@ -1199,12 +1020,11 @@ final class MetadataOps {
     }
 
     private Response getIndexColumns(Request req) throws SQLException {
-        int connId = req.getInt("conn-id");
-        String catalog = getOptionalString(req, "catalog");
-        String schema = getOptionalString(req, "schema");
+        Connection conn = connMgr.getMetadata(req.getInt("conn-id"));
+        String catalog = req.getOptionalString("catalog");
+        String schema = req.getOptionalString("schema");
         String index = req.getString("index");
-        String table = getOptionalString(req, "table");
-        Connection conn = connMgr.getMetadata(connId);
+        String table = req.getOptionalString("table");
         List<Map<String, Object>> columns = isOracle(conn)
             ? getOracleIndexColumns(conn, schema, index)
             : getJdbcIndexColumns(conn, catalog, schema, index, table);
@@ -1214,41 +1034,22 @@ final class MetadataOps {
     private List<Map<String, Object>> getOracleIndexColumns(Connection conn, String schema, String index)
             throws SQLException {
         OracleSchema os = OracleSchema.of(currentOracleUser(conn), schema);
-        String sql;
-        if (os.useUserTables()) {
-            sql = """
-                SELECT column_name, column_position, descend
-                FROM user_ind_columns
-                WHERE index_name = ?
-                ORDER BY column_position
-                """;
-        } else {
-            sql = """
-                SELECT column_name, column_position, descend
-                FROM all_ind_columns
-                WHERE index_owner = ?
-                  AND index_name = ?
-                ORDER BY column_position
-                """;
-        }
-        List<Map<String, Object>> columns = new ArrayList<>();
-        try (PreparedStatement ps = prepareOracleStatement(conn, sql)) {
-            int i = 1;
-            if (!os.useUserTables()) {
-                ps.setString(i++, os.owner());
-            }
-            ps.setString(i, index.toUpperCase(Locale.ROOT));
-            try (ResultSet rs = ps.executeQuery()) {
-                while (rs.next()) {
-                    columns.add(entryMap(
-                        "name", rs.getString("column_name"),
-                        "position", rs.getInt("column_position"),
-                        "descend", rs.getString("descend")
-                    ));
-                }
-            }
-        }
-        return columns;
+        return queryOracle(conn, os, """
+            SELECT column_name, column_position, descend
+            FROM user_ind_columns
+            WHERE index_name = ?
+            ORDER BY column_position
+            """, """
+            SELECT column_name, column_position, descend
+            FROM all_ind_columns
+            WHERE index_owner = ?
+              AND index_name = ?
+            ORDER BY column_position
+            """, rs -> entryMap(
+                "name", rs.getString("column_name"),
+                "position", rs.getInt("column_position"),
+                "descend", rs.getString("descend")
+            ), upper(index));
     }
 
     private List<Map<String, Object>> getJdbcIndexColumns(Connection conn, String catalog, String schema,
@@ -1280,10 +1081,7 @@ final class MetadataOps {
                     columns.add(entryMap(
                         "name", rs.getString("COLUMN_NAME"),
                         "position", rs.getInt("ORDINAL_POSITION"),
-                        "descend", switch (Objects.toString(rs.getString("ASC_OR_DESC"), "")) {
-                            case "D" -> "DESC";
-                            default -> "ASC";
-                        }
+                        "descend", "D".equals(rs.getString("ASC_OR_DESC")) ? "DESC" : "ASC"
                     ));
                 }
             }
@@ -1293,9 +1091,8 @@ final class MetadataOps {
     }
 
     private Response getSequences(Request req, CursorManager.Lane lane) throws SQLException {
-        int connId = req.getInt("conn-id");
-        String schema = (String) req.params.get("schema");
-        Connection conn = sessionFor(lane, connId);
+        Connection conn = sessionFor(lane, req.getInt("conn-id"));
+        String schema = req.getOptionalString("schema");
         List<Map<String, Object>> sequences = isOracle(conn)
             ? getOracleSequences(conn, schema)
             : getDialectSequences(conn, schema);
@@ -1305,143 +1102,86 @@ final class MetadataOps {
     private List<Map<String, Object>> getOracleSequences(Connection conn, String schema)
             throws SQLException {
         OracleSchema os = OracleSchema.of(currentOracleUser(conn), schema);
-        String sql;
-        if (os.useUserTables()) {
-            sql = """
-                SELECT sequence_name, min_value, max_value, increment_by, last_number
-                FROM user_sequences
-                ORDER BY sequence_name
-                """;
-        } else {
-            sql = """
-                SELECT sequence_name, min_value, max_value, increment_by, last_number
-                FROM all_sequences
-                WHERE sequence_owner = ?
-                ORDER BY sequence_name
-                """;
-        }
-        List<Map<String, Object>> sequences = new ArrayList<>();
-        try (PreparedStatement ps = prepareOracleStatement(conn, sql)) {
-            if (!os.useUserTables()) {
-                ps.setString(1, os.owner());
-            }
-            try (ResultSet rs = ps.executeQuery()) {
-                while (rs.next()) {
-                    sequences.add(entryMap(
-                        "name", rs.getString("sequence_name"),
-                        "type", "SEQUENCE",
-                        "schema", os.owner(),
-                        "source-schema", os.owner(),
-                        "min", rs.getObject("min_value"),
-                        "max", rs.getObject("max_value"),
-                        "increment", rs.getObject("increment_by"),
-                        "last", rs.getObject("last_number")
-                    ));
-                }
-            }
-        }
-        return sequences;
+        return queryOracle(conn, os, """
+            SELECT sequence_name, min_value, max_value, increment_by, last_number
+            FROM user_sequences
+            ORDER BY sequence_name
+            """, """
+            SELECT sequence_name, min_value, max_value, increment_by, last_number
+            FROM all_sequences
+            WHERE sequence_owner = ?
+            ORDER BY sequence_name
+            """, rs -> entryMap(
+                "name", rs.getString("sequence_name"),
+                "type", "SEQUENCE",
+                "schema", os.owner(),
+                "source-schema", os.owner(),
+                "min", rs.getObject("min_value"),
+                "max", rs.getObject("max_value"),
+                "increment", rs.getObject("increment_by"),
+                "last", rs.getObject("last_number")
+            ));
     }
 
     private List<Map<String, Object>> getDialectSequences(Connection conn, String schema)
             throws SQLException {
-        String product = conn.getMetaData().getDatabaseProductName().toLowerCase(Locale.ROOT);
-        if (product.contains("postgres")) {
-            String effectiveSchema = (schema == null || schema.isBlank()) ? "current_schema()" : "?";
-            String sql = """
-                SELECT sequencename, min_value, max_value, increment_by, last_value
-                FROM pg_sequences
-                WHERE schemaname = %s
-                ORDER BY sequencename
-                """.formatted(effectiveSchema);
-            List<Map<String, Object>> sequences = new ArrayList<>();
-            try (PreparedStatement ps = prepareTrackedStatement(conn, sql)) {
-                ps.setQueryTimeout(ORACLE_METADATA_TIMEOUT_SECONDS);
-                if (!"current_schema()".equals(effectiveSchema)) {
-                    ps.setString(1, schema);
-                }
-                try (ResultSet rs = ps.executeQuery()) {
-                    while (rs.next()) {
-                        sequences.add(entryMap(
-                            "name", rs.getString("sequencename"),
-                            "type", "SEQUENCE",
-                            "schema", schema,
-                            "source-schema", schema,
-                            "min", rs.getObject("min_value"),
-                            "max", rs.getObject("max_value"),
-                            "increment", rs.getObject("increment_by"),
-                            "last", rs.getObject("last_value")
-                        ));
-                    }
-                }
-            }
-            return sequences;
+        if (!productNameLower(conn).contains("postgres")) {
+            return List.of();
         }
-        return List.of();
+        boolean hasSchema = schema != null && !schema.isBlank();
+        String sql = """
+            SELECT sequencename, min_value, max_value, increment_by, last_value
+            FROM pg_sequences
+            WHERE schemaname = %s
+            ORDER BY sequencename
+            """.formatted(hasSchema ? "?" : "current_schema()");
+        try (PreparedStatement ps = prepareTrackedStatement(conn, sql)) {
+            ps.setQueryTimeout(ORACLE_METADATA_TIMEOUT_SECONDS);
+            return queryList(ps, rs -> entryMap(
+                "name", rs.getString("sequencename"),
+                "type", "SEQUENCE",
+                "schema", schema,
+                "source-schema", schema,
+                "min", rs.getObject("min_value"),
+                "max", rs.getObject("max_value"),
+                "increment", rs.getObject("increment_by"),
+                "last", rs.getObject("last_value")
+            ), hasSchema ? new String[]{schema} : new String[0]);
+        }
     }
 
-    private Response getProcedures(Request req, CursorManager.Lane lane) throws SQLException {
-        int connId = req.getInt("conn-id");
-        String catalog = getOptionalString(req, "catalog");
-        String schema = getOptionalString(req, "schema");
-        Connection conn = sessionFor(lane, connId);
-        List<Map<String, Object>> procedures = isOracle(conn)
-            ? getOracleRoutines(conn, schema, "PROCEDURE")
-            : getJdbcRoutines(conn, catalog, schema, true);
-        return Response.ok(req.id, Map.of("procedures", procedures));
-    }
-
-    private Response getFunctions(Request req, CursorManager.Lane lane) throws SQLException {
-        int connId = req.getInt("conn-id");
-        String catalog = getOptionalString(req, "catalog");
-        String schema = getOptionalString(req, "schema");
-        Connection conn = sessionFor(lane, connId);
-        List<Map<String, Object>> functions = isOracle(conn)
-            ? getOracleRoutines(conn, schema, "FUNCTION")
-            : getJdbcRoutines(conn, catalog, schema, false);
-        return Response.ok(req.id, Map.of("functions", functions));
+    private Response getRoutines(Request req, CursorManager.Lane lane, boolean procedures)
+            throws SQLException {
+        Connection conn = sessionFor(lane, req.getInt("conn-id"));
+        String catalog = req.getOptionalString("catalog");
+        String schema = req.getOptionalString("schema");
+        List<Map<String, Object>> routines = isOracle(conn)
+            ? getOracleRoutines(conn, schema, procedures ? "PROCEDURE" : "FUNCTION")
+            : getJdbcRoutines(conn, catalog, schema, procedures);
+        return Response.ok(req.id, Map.of(procedures ? "procedures" : "functions", routines));
     }
 
     private List<Map<String, Object>> getOracleRoutines(Connection conn, String schema, String type)
             throws SQLException {
         OracleSchema os = OracleSchema.of(currentOracleUser(conn), schema);
-        String sql;
-        if (os.useUserTables()) {
-            sql = """
-                SELECT object_name, status
-                FROM user_objects
-                WHERE object_type = ?
-                ORDER BY object_name
-                """;
-        } else {
-            sql = """
-                SELECT object_name, status
-                FROM all_objects
-                WHERE owner = ?
-                  AND object_type = ?
-                ORDER BY object_name
-                """;
-        }
-        List<Map<String, Object>> routines = new ArrayList<>();
-        try (PreparedStatement ps = prepareOracleStatement(conn, sql)) {
-            int i = 1;
-            if (!os.useUserTables()) {
-                ps.setString(i++, os.owner());
-            }
-            ps.setString(i, type);
-            try (ResultSet rs = ps.executeQuery()) {
-                while (rs.next()) {
-                    routines.add(entryMap(
-                        "name", rs.getString("object_name"),
-                        "type", type,
-                        "schema", os.owner(),
-                        "source-schema", os.owner(),
-                        "status", rs.getString("status")
-                    ));
-                }
-            }
-        }
-        return routines;
+        return queryOracle(conn, os, """
+            SELECT object_name, status
+            FROM user_objects
+            WHERE object_type = ?
+            ORDER BY object_name
+            """, """
+            SELECT object_name, status
+            FROM all_objects
+            WHERE owner = ?
+              AND object_type = ?
+            ORDER BY object_name
+            """, rs -> entryMap(
+                "name", rs.getString("object_name"),
+                "type", type,
+                "schema", os.owner(),
+                "source-schema", os.owner(),
+                "status", rs.getString("status")
+            ), type);
     }
 
     private List<Map<String, Object>> getJdbcRoutines(Connection conn, String catalog,
@@ -1458,9 +1198,7 @@ final class MetadataOps {
                 if (!matchesRequestedCatalog(conn, rs, catalog, catCol, schemCol)) {
                     continue;
                 }
-                String name = procedures
-                    ? rs.getString("PROCEDURE_NAME")
-                    : rs.getString("FUNCTION_NAME");
+                String name = rs.getString(procedures ? "PROCEDURE_NAME" : "FUNCTION_NAME");
                 String specificName = rs.getString("SPECIFIC_NAME");
                 String rowSchema = optionalStringColumn(rs, schemCol);
                 String effectiveSchema = (rowSchema != null && !rowSchema.isBlank())
@@ -1478,12 +1216,11 @@ final class MetadataOps {
     }
 
     private Response getRoutineParams(Request req, boolean procedure) throws SQLException {
-        int connId = req.getInt("conn-id");
-        String catalog = getOptionalString(req, "catalog");
-        String schema = getOptionalString(req, "schema");
+        Connection conn = connMgr.getMetadata(req.getInt("conn-id"));
+        String catalog = req.getOptionalString("catalog");
+        String schema = req.getOptionalString("schema");
         String name = req.getString("name");
-        String identity = getOptionalString(req, "identity");
-        Connection conn = connMgr.getMetadata(connId);
+        String identity = req.getOptionalString("identity");
         List<Map<String, Object>> params = isOracle(conn)
             ? getOracleRoutineParams(conn, schema, name)
             : getJdbcRoutineParams(conn, catalog, schema, name, identity, procedure);
@@ -1493,45 +1230,28 @@ final class MetadataOps {
     private List<Map<String, Object>> getOracleRoutineParams(Connection conn, String schema, String name)
             throws SQLException {
         OracleSchema os = OracleSchema.of(currentOracleUser(conn), schema);
-        String sql;
-        if (os.useUserTables()) {
-            sql = """
-                SELECT argument_name, data_type, in_out, position
-                FROM user_arguments
-                WHERE object_name = ?
-                  AND package_name IS NULL
-                ORDER BY position
-                """;
-        } else {
-            sql = """
-                SELECT argument_name, data_type, in_out, position
-                FROM all_arguments
-                WHERE owner = ?
-                  AND object_name = ?
-                  AND package_name IS NULL
-                ORDER BY position
-                """;
-        }
-        List<Map<String, Object>> params = new ArrayList<>();
-        try (PreparedStatement ps = prepareOracleStatement(conn, sql)) {
-            int i = 1;
-            if (!os.useUserTables()) {
-                ps.setString(i++, os.owner());
-            }
-            ps.setString(i, name.toUpperCase(Locale.ROOT));
-            try (ResultSet rs = ps.executeQuery()) {
-                while (rs.next()) {
-                    int position = rs.getInt("position");
-                    params.add(entryMap(
-                        "name", rs.getString("argument_name"),
-                        "type", rs.getString("data_type"),
-                        "mode", position == 0 ? "RETURN" : rs.getString("in_out"),
-                        "position", position
-                    ));
-                }
-            }
-        }
-        return params;
+        return queryOracle(conn, os, """
+            SELECT argument_name, data_type, in_out, position
+            FROM user_arguments
+            WHERE object_name = ?
+              AND package_name IS NULL
+            ORDER BY position
+            """, """
+            SELECT argument_name, data_type, in_out, position
+            FROM all_arguments
+            WHERE owner = ?
+              AND object_name = ?
+              AND package_name IS NULL
+            ORDER BY position
+            """, rs -> {
+                int position = rs.getInt("position");
+                return entryMap(
+                    "name", rs.getString("argument_name"),
+                    "type", rs.getString("data_type"),
+                    "mode", position == 0 ? "RETURN" : rs.getString("in_out"),
+                    "position", position
+                );
+            }, upper(name));
     }
 
     private List<Map<String, Object>> getJdbcRoutineParams(Connection conn, String catalog,
@@ -1540,7 +1260,7 @@ final class MetadataOps {
             throws SQLException {
         DatabaseMetaData meta = conn.getMetaData();
         List<Map<String, Object>> params = new ArrayList<>();
-        String specificName = specificNameFromIdentity(identity);
+        String specificName = stripPrefix(identity, "SPECIFIC_NAME:");
         String catCol = procedures ? "PROCEDURE_CAT" : "FUNCTION_CAT";
         String schemCol = procedures ? "PROCEDURE_SCHEM" : "FUNCTION_SCHEM";
         try (ResultSet rs = procedures
@@ -1566,66 +1286,41 @@ final class MetadataOps {
         return params;
     }
 
-    private Response getObjectSource(Request req) throws SQLException {
-        int connId = req.getInt("conn-id");
-        String schema = (String) req.params.get("schema");
+    private Response getObjectText(Request req, boolean ddl) throws SQLException {
+        Connection conn = connMgr.getMetadata(req.getInt("conn-id"));
+        String schema = req.getOptionalString("schema");
         String name = req.getString("name");
         String type = req.getString("type");
-        String identity = getOptionalString(req, "identity");
-        Connection conn = connMgr.getMetadata(connId);
-        String source = isOracle(conn)
-            ? getOracleObjectSource(conn, schema, name, type)
-            : getDialectObjectSource(conn, schema, name, type, identity);
-        return Response.ok(req.id, entryMap("source", source));
-    }
-
-    private Response getObjectDdl(Request req) throws SQLException {
-        int connId = req.getInt("conn-id");
-        String schema = (String) req.params.get("schema");
-        String name = req.getString("name");
-        String type = req.getString("type");
-        String identity = getOptionalString(req, "identity");
-        Connection conn = connMgr.getMetadata(connId);
-        String ddl = isOracle(conn)
-            ? getOracleObjectDdl(conn, schema, name, type)
-            : getDialectObjectDdl(conn, schema, name, type, identity);
-        return Response.ok(req.id, entryMap("ddl", ddl));
+        String identity = req.getOptionalString("identity");
+        String text;
+        if (isOracle(conn)) {
+            text = ddl
+                ? getOracleObjectDdl(conn, schema, name, type)
+                : getOracleObjectSource(conn, schema, name, type);
+        } else {
+            text = ddl
+                ? getDialectObjectDdl(conn, schema, name, type, identity)
+                : getDialectObjectSource(conn, schema, name, type, identity);
+        }
+        return Response.ok(req.id, entryMap(ddl ? "ddl" : "source", text));
     }
 
     private String getOracleObjectSource(Connection conn, String schema, String name, String type)
             throws SQLException {
         OracleSchema os = OracleSchema.of(currentOracleUser(conn), schema);
-        String sql;
-        if (os.useUserTables()) {
-            sql = """
-                SELECT text
-                FROM user_source
-                WHERE name = ? AND type = ?
-                ORDER BY line
-                """;
-        } else {
-            sql = """
-                SELECT text
-                FROM all_source
-                WHERE owner = ? AND name = ? AND type = ?
-                ORDER BY line
-                """;
-        }
-        StringBuilder source = new StringBuilder();
-        try (PreparedStatement ps = prepareOracleStatement(conn, sql)) {
-            int i = 1;
-            if (!os.useUserTables()) {
-                ps.setString(i++, os.owner());
-            }
-            ps.setString(i++, name.toUpperCase(Locale.ROOT));
-            ps.setString(i, type.toUpperCase(Locale.ROOT));
-            try (ResultSet rs = ps.executeQuery()) {
-                while (rs.next()) {
-                    source.append(Objects.toString(rs.getString("text"), ""));
-                }
-            }
-        }
-        return source.length() == 0 ? null : source.toString();
+        List<String> lines = queryOracle(conn, os, """
+            SELECT text
+            FROM user_source
+            WHERE name = ? AND type = ?
+            ORDER BY line
+            """, """
+            SELECT text
+            FROM all_source
+            WHERE owner = ? AND name = ? AND type = ?
+            ORDER BY line
+            """, rs -> Objects.toString(rs.getString("text"), ""), upper(name), upper(type));
+        String joined = String.join("", lines);
+        return joined.isEmpty() ? null : joined;
     }
 
     private String getOracleObjectDdl(Connection conn, String schema, String name, String type)
@@ -1633,14 +1328,9 @@ final class MetadataOps {
         OracleSchema os = OracleSchema.of(currentOracleUser(conn), schema);
         String sql = "SELECT DBMS_METADATA.GET_DDL(?, ?, ?) FROM DUAL";
         try (PreparedStatement ps = prepareOracleStatement(conn, sql)) {
-            ps.setString(1, type.toUpperCase(Locale.ROOT));
-            ps.setString(2, name.toUpperCase(Locale.ROOT));
-            ps.setString(3, os.owner());
+            bindStrings(ps, upper(type), upper(name), os.owner());
             try (ResultSet rs = ps.executeQuery()) {
-                if (!rs.next()) {
-                    return null;
-                }
-                return readLargeText(rs, 1);
+                return rs.next() ? readLargeText(rs, 1) : null;
             }
         }
     }
@@ -1648,15 +1338,14 @@ final class MetadataOps {
     private String getDialectObjectSource(Connection conn, String schema, String name,
                                           String type, String identity)
             throws SQLException {
-        String product = conn.getMetaData().getDatabaseProductName().toLowerCase(Locale.ROOT);
-        if (!product.contains("postgres")) {
+        if (!productNameLower(conn).contains("postgres")) {
             return null;
         }
-        String oid = oidFromIdentity(identity);
+        String oid = stripPrefix(identity, "OID:");
         if (oid == null) {
             return null;
         }
-        String sql = switch (type.toUpperCase(Locale.ROOT)) {
+        String sql = switch (upper(type)) {
             case "PROCEDURE", "FUNCTION" -> "SELECT pg_get_functiondef(?::oid)";
             case "TRIGGER" -> "SELECT pg_get_triggerdef(?::oid, true)";
             default -> null;
@@ -1664,48 +1353,42 @@ final class MetadataOps {
         if (sql == null) {
             return null;
         }
-        try (PreparedStatement ps = prepareTrackedStatement(conn, sql)) {
-            ps.setString(1, oid);
-            try (ResultSet rs = ps.executeQuery()) {
-                return rs.next() ? rs.getString(1) : null;
-            }
-        }
+        return querySingleString(conn, sql, oid);
     }
 
     private String getDialectObjectDdl(Connection conn, String schema, String name,
                                        String type, String identity)
             throws SQLException {
-        String product = conn.getMetaData().getDatabaseProductName().toLowerCase(Locale.ROOT);
-        if (!product.contains("postgres")) {
+        if (!productNameLower(conn).contains("postgres")) {
             return null;
         }
-        return switch (type.toUpperCase(Locale.ROOT)) {
+        String effectiveSchema = (schema == null || schema.isBlank()) ? null : schema;
+        return switch (upper(type)) {
             case "INDEX" -> querySingleString(
                 conn,
                 "SELECT pg_get_indexdef(i.oid) " +
                     "FROM pg_class i JOIN pg_namespace n ON n.oid = i.relnamespace " +
                     "WHERE i.relkind = 'i' AND i.relname = ? AND n.nspname = COALESCE(?, current_schema())",
-                name, schema);
+                name, effectiveSchema);
             case "VIEW" -> querySingleString(
                 conn,
                 "SELECT format('CREATE OR REPLACE VIEW %I.%I AS', schemaname, viewname) || E'\\n' || definition " +
                     "FROM pg_catalog.pg_views WHERE viewname = ? AND schemaname = COALESCE(?, current_schema())",
-                name, schema);
+                name, effectiveSchema);
             case "SEQUENCE" -> querySingleString(
                 conn,
                 "SELECT format('CREATE SEQUENCE %I.%I INCREMENT BY %s MINVALUE %s MAXVALUE %s START WITH %s;', " +
                     "schemaname, sequencename, increment_by, min_value, max_value, start_value) " +
                     "FROM pg_sequences WHERE sequencename = ? AND schemaname = COALESCE(?, current_schema())",
-                name, schema);
+                name, effectiveSchema);
             case "TRIGGER" -> getDialectObjectSource(conn, schema, name, type, identity);
             default -> null;
         };
     }
 
-    private String querySingleString(Connection conn, String sql, String value, String schema) throws SQLException {
+    private String querySingleString(Connection conn, String sql, String... params) throws SQLException {
         try (PreparedStatement ps = prepareTrackedStatement(conn, sql)) {
-            ps.setString(1, value);
-            ps.setString(2, schema == null || schema.isBlank() ? null : schema);
+            bindStrings(ps, params);
             try (ResultSet rs = ps.executeQuery()) {
                 return rs.next() ? rs.getString(1) : null;
             }
@@ -1733,10 +1416,9 @@ final class MetadataOps {
     }
 
     private Response getTriggers(Request req, CursorManager.Lane lane) throws SQLException {
-        int connId = req.getInt("conn-id");
-        String schema = (String) req.params.get("schema");
-        String table = getOptionalString(req, "table");
-        Connection conn = sessionFor(lane, connId);
+        Connection conn = sessionFor(lane, req.getInt("conn-id"));
+        String schema = req.getOptionalString("schema");
+        String table = req.getOptionalString("table");
         List<Map<String, Object>> triggers = isOracle(conn)
             ? getOracleTriggers(conn, schema, table)
             : getDialectTriggers(conn, schema, table);
@@ -1746,53 +1428,33 @@ final class MetadataOps {
     private List<Map<String, Object>> getOracleTriggers(Connection conn, String schema, String table)
             throws SQLException {
         OracleSchema os = OracleSchema.of(currentOracleUser(conn), schema);
-        String sql;
-        if (os.useUserTables()) {
-            sql = """
-                SELECT trigger_name, table_name, triggering_event, trigger_type, status
-                FROM user_triggers
-                WHERE (? IS NULL OR table_name = ?)
-                ORDER BY table_name, trigger_name
-                """;
-        } else {
-            sql = """
-                SELECT trigger_name, table_name, triggering_event, trigger_type, status
-                FROM all_triggers
-                WHERE owner = ?
-                  AND (? IS NULL OR table_name = ?)
-                ORDER BY table_name, trigger_name
-                """;
-        }
-        List<Map<String, Object>> triggers = new ArrayList<>();
-        try (PreparedStatement ps = prepareOracleStatement(conn, sql)) {
-            int i = 1;
-            if (!os.useUserTables()) {
-                ps.setString(i++, os.owner());
-            }
-            String tableName = table == null ? null : table.toUpperCase(Locale.ROOT);
-            ps.setString(i++, tableName);
-            ps.setString(i, tableName);
-            try (ResultSet rs = ps.executeQuery()) {
-                while (rs.next()) {
-                    triggers.add(entryMap(
-                        "name", rs.getString("trigger_name"),
-                        "type", "TRIGGER",
-                        "schema", os.owner(),
-                        "source-schema", os.owner(),
-                        "table", rs.getString("table_name"),
-                        "event", rs.getString("triggering_event"),
-                        "timing", rs.getString("trigger_type"),
-                        "status", rs.getString("status")
-                    ));
-                }
-            }
-        }
-        return triggers;
+        String tableName = upper(table);
+        return queryOracle(conn, os, """
+            SELECT trigger_name, table_name, triggering_event, trigger_type, status
+            FROM user_triggers
+            WHERE (? IS NULL OR table_name = ?)
+            ORDER BY table_name, trigger_name
+            """, """
+            SELECT trigger_name, table_name, triggering_event, trigger_type, status
+            FROM all_triggers
+            WHERE owner = ?
+              AND (? IS NULL OR table_name = ?)
+            ORDER BY table_name, trigger_name
+            """, rs -> entryMap(
+                "name", rs.getString("trigger_name"),
+                "type", "TRIGGER",
+                "schema", os.owner(),
+                "source-schema", os.owner(),
+                "table", rs.getString("table_name"),
+                "event", rs.getString("triggering_event"),
+                "timing", rs.getString("trigger_type"),
+                "status", rs.getString("status")
+            ), tableName, tableName);
     }
 
     private List<Map<String, Object>> getDialectTriggers(Connection conn, String schema, String table)
             throws SQLException {
-        String product = conn.getMetaData().getDatabaseProductName().toLowerCase(Locale.ROOT);
+        String product = productNameLower(conn);
         if (product.contains("postgres")) {
             return getPostgresTriggers(conn, schema, table);
         }
@@ -1804,7 +1466,7 @@ final class MetadataOps {
 
     private List<Map<String, Object>> getPostgresTriggers(Connection conn, String schema, String table)
             throws SQLException {
-        String effectiveSchema = (schema == null || schema.isBlank()) ? "current_schema()" : "?";
+        boolean hasSchema = schema != null && !schema.isBlank();
         String sql = """
             SELECT t.trigger_name, t.event_object_table, t.event_manipulation,
                    t.action_timing, pg_t.oid
@@ -1817,15 +1479,12 @@ final class MetadataOps {
               AND NOT pg_t.tgisinternal
               AND (? IS NULL OR t.event_object_table = ?)
             ORDER BY t.event_object_table, t.trigger_name
-            """.formatted(effectiveSchema);
+            """.formatted(hasSchema ? "?" : "current_schema()");
         Map<String, Map<String, Object>> grouped = new LinkedHashMap<>();
         try (PreparedStatement ps = prepareTrackedStatement(conn, sql)) {
-            int i = 1;
-            if (!"current_schema()".equals(effectiveSchema)) {
-                ps.setString(i++, schema);
-            }
-            ps.setString(i++, table);
-            ps.setString(i, table);
+            bindStrings(ps, hasSchema
+                ? new String[]{schema, table, table}
+                : new String[]{table, table});
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
                     String key = rs.getString("trigger_name") + "\u0000" + rs.getString("event_object_table");
@@ -1864,26 +1523,74 @@ final class MetadataOps {
               AND (? IS NULL OR EVENT_OBJECT_TABLE = ?)
             ORDER BY EVENT_OBJECT_TABLE, TRIGGER_NAME
             """;
-        List<Map<String, Object>> triggers = new ArrayList<>();
         try (PreparedStatement ps = prepareTrackedStatement(conn, sql)) {
-            ps.setString(1, table);
-            ps.setString(2, table);
-            try (ResultSet rs = ps.executeQuery()) {
-                while (rs.next()) {
-                    triggers.add(entryMap(
-                        "name", rs.getString("TRIGGER_NAME"),
-                        "type", "TRIGGER",
-                        "schema", schema,
-                        "source-schema", schema,
-                        "table", rs.getString("EVENT_OBJECT_TABLE"),
-                        "event", rs.getString("EVENT_MANIPULATION"),
-                        "timing", rs.getString("ACTION_TIMING"),
-                        "status", "ENABLED"
-                    ));
-                }
+            return queryList(ps, rs -> entryMap(
+                "name", rs.getString("TRIGGER_NAME"),
+                "type", "TRIGGER",
+                "schema", schema,
+                "source-schema", schema,
+                "table", rs.getString("EVENT_OBJECT_TABLE"),
+                "event", rs.getString("EVENT_MANIPULATION"),
+                "timing", rs.getString("ACTION_TIMING"),
+                "status", "ENABLED"
+            ), table, table);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Query and Oracle helpers
+    // -------------------------------------------------------------------------
+
+    private <T> List<T> queryOracle(Connection conn, OracleSchema os,
+                                    String userSql, String allSql,
+                                    RowMapper<T> mapper, String... args)
+            throws SQLException {
+        if (os.useUserTables()) {
+            return queryOracleList(conn, userSql, mapper, args);
+        }
+        String[] params = new String[args.length + 1];
+        params[0] = os.owner();
+        System.arraycopy(args, 0, params, 1, args.length);
+        return queryOracleList(conn, allSql, mapper, params);
+    }
+
+    private <T> List<T> queryOracleList(Connection conn, String sql,
+                                        RowMapper<T> mapper, String... params)
+            throws SQLException {
+        try (PreparedStatement ps = prepareOracleStatement(conn, sql)) {
+            return queryList(ps, mapper, params);
+        }
+    }
+
+    private static <T> List<T> queryList(PreparedStatement ps, RowMapper<T> mapper,
+                                         String... params) throws SQLException {
+        bindStrings(ps, params);
+        List<T> rows = new ArrayList<>();
+        try (ResultSet rs = ps.executeQuery()) {
+            while (rs.next()) {
+                rows.add(mapper.map(rs));
             }
         }
-        return triggers;
+        return rows;
+    }
+
+    private static void bindStrings(PreparedStatement ps, String... params) throws SQLException {
+        for (int i = 0; i < params.length; i++) {
+            ps.setString(i + 1, params[i]);
+        }
+    }
+
+    private static String upper(String value) {
+        return value == null ? null : value.toUpperCase(Locale.ROOT);
+    }
+
+    private static String oraclePrefixPattern(String prefix) {
+        return ((prefix == null || prefix.isBlank()) ? "" : prefix.toUpperCase(Locale.ROOT)) + "%";
+    }
+
+    private static String productNameLower(Connection conn) throws SQLException {
+        return Objects.toString(conn.getMetaData().getDatabaseProductName(), "")
+            .toLowerCase(Locale.ROOT);
     }
 
     private void recordGeneratedSql(String sql) {
@@ -1906,32 +1613,8 @@ final class MetadataOps {
             setFetchSizeQuietly(ps, ORACLE_METADATA_FETCH_SIZE);
             return ps;
         } catch (SQLException | RuntimeException e) {
-            closeStatementQuietly(ps);
+            JdbcSupport.closeQuietly(ps, null, null);
             throw e;
-        }
-    }
-
-    private void setFetchSizeQuietly(Statement stmt, int fetchSize) {
-        try {
-            stmt.setFetchSize(fetchSize);
-        } catch (SQLException | UnsupportedOperationException | AbstractMethodError ignored) {
-            // Optional prefetch hint; Oracle uses it to avoid 10-row round trips.
-        }
-    }
-
-    private void setFetchSizeQuietly(ResultSet rs, int fetchSize) {
-        try {
-            rs.setFetchSize(fetchSize);
-        } catch (SQLException | UnsupportedOperationException | AbstractMethodError ignored) {
-            // Optional driver hint.
-        }
-    }
-
-    private void freeQuietly(Clob clob) {
-        try {
-            clob.free();
-        } catch (SQLException | UnsupportedOperationException | AbstractMethodError ignored) {
-            // Optional JDBC 4 cleanup; releases Oracle temporary CLOB locators.
         }
     }
 
@@ -1965,16 +1648,12 @@ final class MetadataOps {
             throw new SQLException("Schema must not be blank");
         }
         if (isOracle(conn)) {
-            String sql = "ALTER SESSION SET CURRENT_SCHEMA = "
-                + quoteIdentifier(trimmed, "oracle");
-            executeTrackedStatement(conn, sql);
+            executeTrackedStatement(conn,
+                "ALTER SESSION SET CURRENT_SCHEMA = " + quoteIdentifier(trimmed, "oracle"));
             return;
         }
-        String productName = conn.getMetaData().getDatabaseProductName();
-        if (productName != null
-            && productName.toLowerCase(Locale.ROOT).contains("mysql")) {
-            String sql = "USE " + quoteIdentifier(trimmed, "mysql");
-            executeTrackedStatement(conn, sql);
+        if (productNameLower(conn).contains("mysql")) {
+            executeTrackedStatement(conn, "USE " + quoteIdentifier(trimmed, "mysql"));
             return;
         }
         throw new SQLException("Runtime schema switching is not available for this connection");
@@ -1985,28 +1664,6 @@ final class MetadataOps {
             return "`" + identifier.replace("`", "``") + "`";
         }
         return "\"" + identifier.replace("\"", "\"\"") + "\"";
-    }
-
-    private Map<String, Object> entryMap(Object... kvs) {
-        Map<String, Object> map = new LinkedHashMap<>();
-        for (int i = 0; i < kvs.length; i += 2) {
-            Object value = kvs[i + 1];
-            if (value != null) {
-                map.put((String) kvs[i], value);
-            }
-        }
-        return map;
-    }
-
-    private String getOptionalString(Request req, String key) {
-        Object v = req.params.get(key);
-        if (v == null) {
-            return null;
-        }
-        if (v instanceof String s) {
-            return s;
-        }
-        throw new IllegalArgumentException("Non-string param: " + key);
     }
 
     private String routinesColumnMode(int columnType, boolean procedures) {
@@ -2023,23 +1680,9 @@ final class MetadataOps {
         return "IN";
     }
 
-    private String specificNameFromIdentity(String identity) {
-        if (identity == null || !identity.startsWith("SPECIFIC_NAME:")) {
-            return null;
-        }
-        return identity.substring("SPECIFIC_NAME:".length());
-    }
-
-    private String oidFromIdentity(String identity) {
-        if (identity == null || !identity.startsWith("OID:")) {
-            return null;
-        }
-        return identity.substring("OID:".length());
-    }
-
-    static boolean isOracle(Connection conn) throws SQLException {
-        String productName = conn.getMetaData().getDatabaseProductName();
-        return productName != null && productName.toLowerCase(Locale.ROOT).contains("oracle");
+    private static String stripPrefix(String value, String prefix) {
+        return (value != null && value.startsWith(prefix))
+            ? value.substring(prefix.length()) : null;
     }
 
     private String currentOracleUser(Connection conn) throws SQLException {
@@ -2056,14 +1699,6 @@ final class MetadataOps {
             user = user.substring(0, bracket);
         }
         return user.strip().toUpperCase(Locale.ROOT);
-    }
-
-    private void closeStatementQuietly(Statement stmt) {
-        try {
-            stmt.close();
-        } catch (Exception ignored) {
-            // Metadata statement cleanup is best-effort.
-        }
     }
 
     private record OracleSchema(boolean useUserTables, String owner) {

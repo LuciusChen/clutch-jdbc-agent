@@ -12,10 +12,8 @@ import java.util.Collections;
 import java.util.Enumeration;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
-import java.util.function.Predicate;
 import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -23,6 +21,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Predicate;
 
 /**
  * Maintains a map of connId → logical JDBC session.
@@ -37,11 +36,8 @@ public class ConnectionManager {
     private final AtomicInteger nextId = new AtomicInteger(1);
     private final AtomicInteger nextSavepointId = new AtomicInteger(1);
     private final Map<Integer, Session> connections = new ConcurrentHashMap<>();
-    private final ExecutorService networkTimeoutExecutor = Executors.newCachedThreadPool(r -> {
-        Thread t = new Thread(r, "clutch-jdbc-network-timeout");
-        t.setDaemon(true);
-        return t;
-    });
+    private final ExecutorService networkTimeoutExecutor = Executors.newCachedThreadPool(
+        JdbcSupport.daemonThreadFactory("clutch-jdbc-network-timeout"));
 
     /**
      * Products whose schema-wide listings run on a third, lazily opened session
@@ -57,17 +53,12 @@ public class ConnectionManager {
     }
 
     ConnectionManager(Clock clock) {
-        this(clock, ConnectionManager::isOracleProduct);
+        this(clock, JdbcSupport::isOracleProduct);
     }
 
     ConnectionManager(Clock clock, Predicate<String> bulkProducts) {
         this.clock = Objects.requireNonNull(clock);
         this.bulkProducts = Objects.requireNonNull(bulkProducts);
-    }
-
-    private static boolean isOracleProduct(String productName) {
-        return productName != null
-            && productName.toLowerCase(Locale.ROOT).contains("oracle");
     }
 
     private String productName(Connection connection) {
@@ -103,23 +94,23 @@ public class ConnectionManager {
         try {
             configurePrimaryConnection(primary, autoCommit);
             String product = productName(primary);
+            boolean bulkEligible = bulkProducts.test(product);
             Properties metadataProps = p;
-            if (isOracleProduct(product)) {
+            if (JdbcSupport.isOracleProduct(product)) {
                 metadataProps = (Properties) p.clone();
                 // DATA_DEFAULT is LONG. Without this the driver fetches one column per trip.
                 metadataProps.putIfAbsent("useFetchSizeWithLongColumn", "true");
             }
-            Connection metadata = openConnection(url, metadataProps, connectTimeoutSeconds, driverClass);
+            Connection metadata = openConfiguredMetadataConnection(
+                url, metadataProps, connectTimeoutSeconds, networkTimeoutSeconds, driverClass);
             try {
-                configureMetadataConnection(metadata, networkTimeoutSeconds);
                 int id = nextId.getAndIncrement();
                 connections.put(id, new Session(
                     primary, metadata, url, metadataProps, connectTimeoutSeconds,
                     networkTimeoutSeconds, driverClass,
-                    validateAfterIdleMillis, clock.millis(),
-                    bulkProducts.test(product)));
+                    validateAfterIdleMillis, clock.millis(), bulkEligible));
                 return id;
-            } catch (SQLException | RuntimeException e) {
+            } catch (RuntimeException e) {
                 closeQuietly(metadata);
                 throw e;
             }
@@ -154,6 +145,26 @@ public class ConnectionManager {
                 throw new SQLException("JDBC driver does not support manual commit mode", e);
             }
         }
+    }
+
+    private Connection openConfiguredMetadataConnection(String url, Properties props,
+                                                        Integer connectTimeoutSeconds,
+                                                        Integer networkTimeoutSeconds,
+                                                        String driverClass) throws SQLException {
+        Connection conn = openConnection(url, props, connectTimeoutSeconds, driverClass);
+        try {
+            configureMetadataConnection(conn, networkTimeoutSeconds);
+            return conn;
+        } catch (SQLException | RuntimeException e) {
+            closeQuietly(conn);
+            throw e;
+        }
+    }
+
+    private Connection openConfiguredMetadataConnection(Session session) throws SQLException {
+        return openConfiguredMetadataConnection(
+            session.url, session.metadataProps, session.connectTimeoutSeconds,
+            session.networkTimeoutSeconds, session.driverClass);
     }
 
     private void configureMetadataConnection(Connection conn, Integer networkTimeoutSeconds)
@@ -234,8 +245,8 @@ public class ConnectionManager {
     /** Return the live primary Connection for {@code connId}, or throw if unknown. */
     public Connection getPrimary(int connId) throws SQLException {
         Session session = requireSession(connId);
-        session.markPrimaryUsed(clock.millis());
-        return session.primary();
+        session.lastPrimaryUseMillis = clock.millis();
+        return session.primary;
     }
 
     /** The Microsoft driver tracks database changes locally as it consumes replies. */
@@ -243,7 +254,7 @@ public class ConnectionManager {
         Session session = connections.get(connId);
         String prefix = "jdbc:sqlserver:";
         return session != null && session.url.regionMatches(true, 0, prefix, 0, prefix.length())
-            ? session.primary().getCatalog() : null;
+            ? session.primary.getCatalog() : null;
     }
 
     /**
@@ -256,7 +267,7 @@ public class ConnectionManager {
             return false;
         }
         try {
-            return session.primary().isClosed();
+            return session.primary.isClosed();
         } catch (UnsupportedOperationException | AbstractMethodError e) {
             return false;
         }
@@ -267,10 +278,10 @@ public class ConnectionManager {
         Session session = requireSession(connId);
         synchronized (session) {
             try {
-                session.primary().commit();
+                session.primary.commit();
                 session.savepoints.clear();
             } finally {
-                session.markPrimaryUsed(clock.millis());
+                session.lastPrimaryUseMillis = clock.millis();
             }
         }
     }
@@ -280,10 +291,10 @@ public class ConnectionManager {
         Session session = requireSession(connId);
         synchronized (session) {
             try {
-                session.primary().rollback();
+                session.primary.rollback();
                 session.savepoints.clear();
             } finally {
-                session.markPrimaryUsed(clock.millis());
+                session.lastPrimaryUseMillis = clock.millis();
             }
         }
     }
@@ -293,13 +304,12 @@ public class ConnectionManager {
         Session session = requireSession(connId);
         synchronized (session) {
             try {
-                Connection primary = session.primary();
-                if (primary.getAutoCommit() != autoCommit) {
-                    primary.setAutoCommit(autoCommit);
+                if (session.primary.getAutoCommit() != autoCommit) {
+                    session.primary.setAutoCommit(autoCommit);
                     session.savepoints.clear();
                 }
             } finally {
-                session.markPrimaryUsed(clock.millis());
+                session.lastPrimaryUseMillis = clock.millis();
             }
         }
     }
@@ -312,7 +322,7 @@ public class ConnectionManager {
     public int createSavepoint(int connId) throws SQLException {
         Session session = requireSession(connId);
         synchronized (session) {
-            Connection primary = session.primary();
+            Connection primary = session.primary;
             if (primary.getAutoCommit()) {
                 throw new SQLException("Cannot create a savepoint in auto-commit mode");
             }
@@ -323,7 +333,7 @@ public class ConnectionManager {
             Savepoint savepoint = primary.setSavepoint();
             int savepointId = nextSavepointId.getAndIncrement();
             session.savepoints.put(savepointId, savepoint);
-            session.markPrimaryUsed(clock.millis());
+            session.lastPrimaryUseMillis = clock.millis();
             return savepointId;
         }
     }
@@ -337,12 +347,12 @@ public class ConnectionManager {
         synchronized (session) {
             Savepoint savepoint = session.savepoint(savepointId);
             try {
-                session.primary().rollback(savepoint);
+                session.primary.rollback(savepoint);
                 session.savepoints.keySet().removeIf(id -> id > savepointId);
-                releaseSavepointIfSupported(session.primary(), savepoint);
+                releaseSavepointIfSupported(session.primary, savepoint);
             } finally {
                 session.savepoints.remove(savepointId);
-                session.markPrimaryUsed(clock.millis());
+                session.lastPrimaryUseMillis = clock.millis();
             }
         }
     }
@@ -352,9 +362,9 @@ public class ConnectionManager {
         Session session = requireSession(connId);
         synchronized (session) {
             Savepoint savepoint = session.savepoint(savepointId);
-            releaseSavepointIfSupported(session.primary(), savepoint);
+            releaseSavepointIfSupported(session.primary, savepoint);
             session.savepoints.keySet().removeIf(id -> id >= savepointId);
-            session.markPrimaryUsed(clock.millis());
+            session.lastPrimaryUseMillis = clock.millis();
         }
     }
 
@@ -386,7 +396,7 @@ public class ConnectionManager {
     public void markPrimaryUsed(int connId) {
         Session session = connections.get(connId);
         if (session != null) {
-            session.markPrimaryUsed(clock.millis());
+            session.lastPrimaryUseMillis = clock.millis();
         }
     }
 
@@ -403,12 +413,7 @@ public class ConnectionManager {
         if (thresholdMillis == 0L || idleMillis < thresholdMillis) {
             return true;
         }
-        try {
-            return session.primary().isValid(timeoutSeconds);
-        } catch (SQLFeatureNotSupportedException | AbstractMethodError unsupported) {
-            logUnsupportedCapability("isValid(" + timeoutSeconds + "s)", unsupported);
-            return true;
-        }
+        return isValidOrUnsupported(session.primary, timeoutSeconds);
     }
 
     /** Mark use of the metadata or bulk session of {@code connId}, for idle validation. */
@@ -432,19 +437,12 @@ public class ConnectionManager {
             return false;
         }
         Connection connection = lane == CursorManager.Lane.BULK
-            ? session.bulk() : session.metadata();
+            ? session.bulk : session.metadata;
         if (connection == null
             || clock.millis() - session.lastUseMillis(lane) < session.validateAfterIdleMillis) {
             return false;
         }
-        try {
-            return !connection.isValid(timeoutSeconds);
-        } catch (SQLFeatureNotSupportedException | AbstractMethodError unsupported) {
-            logUnsupportedCapability("isValid(" + timeoutSeconds + "s)", unsupported);
-            return false;
-        } catch (SQLException e) {
-            return true;
-        }
+        return !isValidQuietly(connection, timeoutSeconds);
     }
 
     /** Return whether {@code connId} still names a live logical session. */
@@ -454,7 +452,7 @@ public class ConnectionManager {
 
     /** Return the live metadata Connection for {@code connId}, or throw if unknown. */
     public Connection getMetadata(int connId) throws SQLException {
-        Connection metadata = requireSession(connId).metadata();
+        Connection metadata = requireSession(connId).metadata;
         if (metadata == null)
             throw new SQLException("Metadata connection is invalid for connection id: " + connId);
         return metadata;
@@ -471,26 +469,18 @@ public class ConnectionManager {
         if (session == null) {
             return false;
         }
-        Connection previous = session.metadata();
+        Connection previous = session.metadata;
         if (sessionUsable(previous, failure)) {
             return false;
         }
-        Connection replacement = openConnection(
-            session.url, session.metadataProps, session.connectTimeoutSeconds,
-            session.driverClass);
-        try {
-            configureMetadataConnection(replacement, session.networkTimeoutSeconds);
-        } catch (SQLException | RuntimeException e) {
-            closeQuietly(replacement);
-            throw e;
-        }
+        Connection replacement = openConfiguredMetadataConnection(session);
         synchronized (session) {
             if (connections.get(connId) != session) {
                 closeQuietly(replacement);
                 throw new SQLException("Unknown connection id: " + connId);
             }
-            previous = session.metadata();
-            session.setMetadata(replacement);
+            previous = session.metadata;
+            session.metadata = replacement;
         }
         // A poison or force-disconnect racing with the swap may already have
         // closed the session's previous connections; do not leave replacement behind.
@@ -505,21 +495,12 @@ public class ConnectionManager {
 
     /** Detach the metadata connection for {@code connId}, then close it off-thread. */
     public void invalidateMetadata(int connId) {
-        Session session = connections.get(connId);
-        if (session == null) {
-            return;
-        }
-        Connection metadata;
-        synchronized (session) {
-            metadata = session.metadata();
-            session.setMetadata(null);
-        }
-        closeAsync(metadata);
+        invalidateSession(connId, CursorManager.Lane.METADATA);
     }
 
     /** Return whether {@code connId} runs schema-wide listings on a bulk session. */
     public boolean usesBulkSession(int connId) throws SQLException {
-        return requireSession(connId).bulkEligible();
+        return requireSession(connId).bulkEligible;
     }
 
     /**
@@ -547,32 +528,24 @@ public class ConnectionManager {
      */
     public boolean openBulkIfAbsent(int connId) throws SQLException {
         Session session = requireSession(connId);
-        if (!session.bulkEligible()) {
+        if (!session.bulkEligible) {
             throw new BulkSessionUnavailable(connId, null);
         }
-        if (session.bulk() != null) {
+        if (session.bulk != null) {
             return false;
         }
         Connection bulk;
         try {
-            bulk = openConnection(
-                session.url, session.metadataProps, session.connectTimeoutSeconds,
-                session.driverClass);
-            try {
-                configureMetadataConnection(bulk, session.networkTimeoutSeconds);
-            } catch (SQLException | RuntimeException e) {
-                closeQuietly(bulk);
-                throw e;
-            }
+            bulk = openConfiguredMetadataConnection(session);
         } catch (SQLException | RuntimeException e) {
-            session.refuseBulk();
+            session.bulkEligible = false;
             LOG.log(System.Logger.Level.WARNING,
                 "Bulk session refused for connection {0}; schema-wide listings "
                     + "use the metadata session: {1}", connId, e.getMessage());
             throw new BulkSessionUnavailable(connId, e);
         }
         synchronized (session) {
-            session.setBulk(bulk);
+            session.bulk = bulk;
         }
         // A poison or force-disconnect during the logon has already closed
         // this session's connections; do not leave the new one behind.
@@ -585,7 +558,7 @@ public class ConnectionManager {
 
     /** Return the open bulk session for {@code connId}, or throw if it has none. */
     public Connection getBulk(int connId) throws SQLException {
-        Connection bulk = requireSession(connId).bulk();
+        Connection bulk = requireSession(connId).bulk;
         if (bulk == null)
             throw new SQLException("Bulk connection is not open for connection id: " + connId);
         return bulk;
@@ -593,16 +566,25 @@ public class ConnectionManager {
 
     /** Detach the bulk session for {@code connId}, then close it off-thread. */
     public void invalidateBulk(int connId) {
+        invalidateSession(connId, CursorManager.Lane.BULK);
+    }
+
+    private void invalidateSession(int connId, CursorManager.Lane lane) {
         Session session = connections.get(connId);
         if (session == null) {
             return;
         }
-        Connection bulk;
+        Connection detached;
         synchronized (session) {
-            bulk = session.bulk();
-            session.setBulk(null);
+            if (lane == CursorManager.Lane.BULK) {
+                detached = session.bulk;
+                session.bulk = null;
+            } else {
+                detached = session.metadata;
+                session.metadata = null;
+            }
         }
-        closeAsync(bulk);
+        closeAsync(detached);
     }
 
     /**
@@ -616,28 +598,31 @@ public class ConnectionManager {
         }
         // Validate outside the monitor: isValid is a round trip, and a
         // concurrent commit or rollback must not wait for it.
-        Connection bulk = session.bulk();
+        Connection bulk = session.bulk;
         if (bulk == null || sessionUsable(bulk, failure)) {
             return false;
         }
         synchronized (session) {
-            if (session.bulk() != bulk) {
+            if (session.bulk != bulk) {
                 return false;
             }
-            session.setBulk(null);
+            session.bulk = null;
         }
         closeAsync(bulk);
         return true;
     }
 
     private void closeAsync(Connection connection) {
-        if (connection == null) {
-            return;
+        if (connection != null) {
+            runAsyncCleanup(() -> closeQuietly(connection));
         }
+    }
+
+    private void runAsyncCleanup(Runnable cleanup) {
         try {
-            networkTimeoutExecutor.execute(() -> closeQuietly(connection));
+            networkTimeoutExecutor.execute(cleanup);
         } catch (RejectedExecutionException e) {
-            closeQuietly(connection);
+            cleanup.run();
         }
     }
 
@@ -649,6 +634,24 @@ public class ConnectionManager {
     /** Return the logical session schema last set by the client, or null. */
     public String currentSchema(int connId) throws SQLException {
         return requireSession(connId).currentSchema;
+    }
+
+    private boolean isValidOrUnsupported(Connection connection, int timeoutSeconds)
+            throws SQLException {
+        try {
+            return connection.isValid(timeoutSeconds);
+        } catch (SQLFeatureNotSupportedException | AbstractMethodError unsupported) {
+            logUnsupportedCapability("isValid(" + timeoutSeconds + "s)", unsupported);
+            return true;
+        }
+    }
+
+    private boolean isValidQuietly(Connection connection, int timeoutSeconds) {
+        try {
+            return isValidOrUnsupported(connection, timeoutSeconds);
+        } catch (SQLException e) {
+            return false;
+        }
     }
 
     private boolean sessionUsable(Connection connection, SQLException failure) {
@@ -665,14 +668,7 @@ public class ConnectionManager {
         } catch (SQLException e) {
             return false;
         }
-        try {
-            return connection.isValid(1);
-        } catch (SQLFeatureNotSupportedException | AbstractMethodError e) {
-            logUnsupportedCapability("isValid(1s)", e);
-            return true;
-        } catch (SQLException e) {
-            return false;
-        }
+        return isValidQuietly(connection, 1);
     }
 
     private static final Set<String> FATAL_SQL_STATES = Set.of(
@@ -748,13 +744,8 @@ public class ConnectionManager {
      */
     public void poison(int connId) {
         Session session = connections.remove(connId);
-        if (session == null) {
-            return;
-        }
-        try {
-            networkTimeoutExecutor.execute(() -> closeSession(session));
-        } catch (RejectedExecutionException e) {
-            closeSession(session);
+        if (session != null) {
+            runAsyncCleanup(() -> closeSession(session));
         }
     }
 
@@ -768,23 +759,13 @@ public class ConnectionManager {
     }
 
     private void closeSession(Session session) {
-        closeQuietly(session.bulk());
-        closeQuietly(session.metadata());
-        closeQuietly(session.primary());
+        closeQuietly(session.bulk);
+        closeQuietly(session.metadata);
+        closeQuietly(session.primary);
     }
 
     private void closeQuietly(Connection connection) {
-        if (connection == null) {
-            return;
-        }
-        try {
-            if (!connection.isClosed()) {
-                connection.close();
-            }
-        } catch (Exception e) {
-            LOG.log(System.Logger.Level.WARNING,
-                "Failed to close JDBC connection during cleanup", e);
-        }
+        JdbcSupport.closeQuietly(connection, LOG, "JDBC connection");
     }
 
     private static final class Session {
@@ -821,38 +802,6 @@ public class ConnectionManager {
             this.lastPrimaryUseMillis = connectedAtMillis;
             this.lastMetadataUseMillis = connectedAtMillis;
             this.bulkEligible = bulkEligible;
-        }
-
-        private Connection primary() {
-            return primary;
-        }
-
-        private Connection metadata() {
-            return metadata;
-        }
-
-        private void setMetadata(Connection metadata) {
-            this.metadata = metadata;
-        }
-
-        private Connection bulk() {
-            return bulk;
-        }
-
-        private void setBulk(Connection bulk) {
-            this.bulk = bulk;
-        }
-
-        private boolean bulkEligible() {
-            return bulkEligible;
-        }
-
-        private void refuseBulk() {
-            this.bulkEligible = false;
-        }
-
-        private void markPrimaryUsed(long nowMillis) {
-            this.lastPrimaryUseMillis = nowMillis;
         }
 
         private long lastUseMillis(CursorManager.Lane lane) {

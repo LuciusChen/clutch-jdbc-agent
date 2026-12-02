@@ -3,8 +3,6 @@ package clutch.jdbc.model;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
 
-import java.util.Map;
-
 /**
  * A single JSON response written to stdout.
  * One line of JSON per response.
