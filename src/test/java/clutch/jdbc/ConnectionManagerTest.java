@@ -2,7 +2,6 @@ package clutch.jdbc;
 
 import org.junit.jupiter.api.Test;
 
-import java.lang.reflect.Proxy;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.sql.Driver;
@@ -29,6 +28,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.IntConsumer;
 import java.util.logging.Logger;
 
+import static clutch.jdbc.JdbcTestSupport.proxy;
+import static clutch.jdbc.JdbcTestSupport.withDriver;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -75,8 +76,7 @@ class ConnectionManagerTest {
     @Test
     void connectDisablesAutoCommitWhenRequested() throws Exception {
         RecordingDriver driver = new RecordingDriver();
-        DriverManager.registerDriver(driver);
-        try {
+        withDriver(driver, () -> {
             ConnectionManager mgr = new ConnectionManager();
             int connId = mgr.connect("jdbc:test:manual-commit", "analyst", "secret",
                 Map.of("applicationName", "clutch"), null, null, null, false,
@@ -87,9 +87,7 @@ class ConnectionManagerTest {
             assertTrue(driver.primaryAutoCommitDisabled);
             assertTrue(driver.metadataReadOnly);
             mgr.disconnect(connId);
-        } finally {
-            DriverManager.deregisterDriver(driver);
-        }
+        });
     }
 
     @Test
@@ -123,8 +121,7 @@ class ConnectionManagerTest {
     @Test
     void savepointsUsePrimaryJdbcObjectsAndOpaqueLocalIds() throws Exception {
         RecordingDriver driver = new RecordingDriver();
-        DriverManager.registerDriver(driver);
-        try {
+        withDriver(driver, () -> {
             ConnectionManager mgr = new ConnectionManager();
             int connId = mgr.connect("jdbc:test:savepoints", "analyst", "secret",
                 Map.of(), null, null, null, false, RecordingDriver.class.getName());
@@ -140,16 +137,13 @@ class ConnectionManagerTest {
             assertEquals(2, driver.primaryReleaseSavepointCalls);
             assertThrows(SQLException.class, () -> mgr.releaseSavepoint(connId, firstId));
             mgr.disconnect(connId);
-        } finally {
-            DriverManager.deregisterDriver(driver);
-        }
+        });
     }
 
     @Test
     void releasingSavepointInvalidatesLaterHandles() throws Exception {
         RecordingDriver driver = new RecordingDriver();
-        DriverManager.registerDriver(driver);
-        try {
+        withDriver(driver, () -> {
             ConnectionManager mgr = new ConnectionManager();
             int connId = mgr.connect("jdbc:test:nested-savepoint-release",
                 "analyst", "secret", Map.of(), null, null, null, false,
@@ -162,16 +156,13 @@ class ConnectionManagerTest {
             assertThrows(SQLException.class, () -> mgr.releaseSavepoint(connId, innerId));
             assertEquals(1, driver.primaryReleaseSavepointCalls);
             mgr.disconnect(connId);
-        } finally {
-            DriverManager.deregisterDriver(driver);
-        }
+        });
     }
 
     @Test
     void primaryTransactionLifecycleInvalidatesSavepointHandles() throws Exception {
         RecordingDriver driver = new RecordingDriver();
-        DriverManager.registerDriver(driver);
-        try {
+        withDriver(driver, () -> {
             ConnectionManager mgr = new ConnectionManager();
             int connId = mgr.connect("jdbc:test:savepoint-lifecycle", "analyst", "secret",
                 Map.of(), null, null, null, false, RecordingDriver.class.getName());
@@ -199,16 +190,13 @@ class ConnectionManagerTest {
             assertEquals(1, driver.primaryRollbackCalls);
             assertEquals(2, driver.primarySetAutoCommitCalls);
             mgr.disconnect(connId);
-        } finally {
-            DriverManager.deregisterDriver(driver);
-        }
+        });
     }
 
     @Test
     void failedTransactionBoundaryKeepsSavepointHandleForRecovery() throws Exception {
         RecordingDriver driver = new RecordingDriver();
-        DriverManager.registerDriver(driver);
-        try {
+        withDriver(driver, () -> {
             ConnectionManager mgr = new ConnectionManager();
             int connId = mgr.connect("jdbc:test:savepoint-commit-failure",
                 "analyst", "secret", Map.of(), null, null, null, false,
@@ -222,16 +210,13 @@ class ConnectionManagerTest {
             mgr.rollbackSavepoint(connId, savepointId);
             assertEquals(1, driver.primaryRollbackToSavepointCalls);
             mgr.disconnect(connId);
-        } finally {
-            DriverManager.deregisterDriver(driver);
-        }
+        });
     }
 
     @Test
     void savepointFailureHandlesRemainOnlyWhenRecoveryIsPossible() throws Exception {
         RecordingDriver driver = new RecordingDriver();
-        DriverManager.registerDriver(driver);
-        try {
+        withDriver(driver, () -> {
             ConnectionManager mgr = new ConnectionManager();
             int connId = mgr.connect("jdbc:test:savepoint-release", "analyst", "secret",
                 Map.of(), null, null, null, false, RecordingDriver.class.getName());
@@ -256,17 +241,14 @@ class ConnectionManagerTest {
             assertThrows(
                 SQLException.class, () -> mgr.releaseSavepoint(connId, failedRollbackId));
             mgr.disconnect(connId);
-        } finally {
-            DriverManager.deregisterDriver(driver);
-        }
+        });
     }
 
     @Test
     void unsupportedExplicitSavepointReleaseStillCompletesLogicalBoundary()
             throws Exception {
         RecordingDriver driver = new RecordingDriver();
-        DriverManager.registerDriver(driver);
-        try {
+        withDriver(driver, () -> {
             ConnectionManager mgr = new ConnectionManager();
             int connId = mgr.connect("jdbc:test:savepoint-release-unsupported",
                 "analyst", "secret", Map.of(), null, null, null, false,
@@ -293,9 +275,7 @@ class ConnectionManagerTest {
                 SQLException.class, () -> mgr.releaseSavepoint(connId, innerBatchId));
             assertEquals(3, driver.primaryReleaseSavepointCalls);
             mgr.disconnect(connId);
-        } finally {
-            DriverManager.deregisterDriver(driver);
-        }
+        });
     }
 
     @Test
@@ -328,8 +308,7 @@ class ConnectionManagerTest {
         driver.throwOnSetAutoCommit = true;
         driver.throwOnSetReadOnly = true;
         driver.throwOnSetNetworkTimeout = true;
-        DriverManager.registerDriver(driver);
-        try {
+        withDriver(driver, () -> {
             ConnectionManager mgr = new ConnectionManager();
             int connId = mgr.connect("jdbc:test:fallbacks", "svc_user", "pw",
                 Map.of("module", "sync"), 5, 13, null, true,
@@ -339,9 +318,7 @@ class ConnectionManagerTest {
             assertEquals(2, driver.connectCount);
             mgr.disconnect(connId);
             assertEquals(2, driver.closedCount);
-        } finally {
-            DriverManager.deregisterDriver(driver);
-        }
+        });
     }
 
     @Test
@@ -379,8 +356,7 @@ class ConnectionManagerTest {
     void reconnectMetadataIfInvalidPreservesPrimarySession() throws Exception {
         RecordingDriver driver = new RecordingDriver();
         driver.invalidMetadataConnectionNumber = 1;
-        DriverManager.registerDriver(driver);
-        try {
+        withDriver(driver, () -> {
             ConnectionManager mgr = new ConnectionManager();
             int connId = mgr.connect("jdbc:test:metadata-recovery", "reader", "secret",
                 Map.of("role", "reporting"), 5, 9, null, false,
@@ -406,9 +382,7 @@ class ConnectionManagerTest {
             mgr.disconnect(connId);
             awaitClosedCount(driver, 4);
             assertEquals(4, driver.closedCount);
-        } finally {
-            DriverManager.deregisterDriver(driver);
-        }
+        });
     }
 
     @Test
@@ -532,8 +506,7 @@ class ConnectionManagerTest {
     @Test
     void poisonRemovesLogicalConnectionBeforeAsynchronousCleanup() throws Exception {
         RecordingDriver driver = new RecordingDriver();
-        DriverManager.registerDriver(driver);
-        try {
+        withDriver(driver, () -> {
             ConnectionManager mgr = new ConnectionManager();
             int connId = mgr.connect("jdbc:test:poison", "reader", "secret",
                 Map.of(), null, null, null, true, RecordingDriver.class.getName());
@@ -547,9 +520,7 @@ class ConnectionManagerTest {
             awaitClosedCount(driver, 2);
             assertEquals(2, driver.closedCount);
             mgr.disconnectAll();
-        } finally {
-            DriverManager.deregisterDriver(driver);
-        }
+        });
     }
 
     @Test
@@ -596,8 +567,7 @@ class ConnectionManagerTest {
     void primaryValidationUsesSessionWallClockAndForegroundActivity() throws Exception {
         MutableClock clock = new MutableClock();
         RecordingDriver driver = new RecordingDriver();
-        DriverManager.registerDriver(driver);
-        try {
+        withDriver(driver, () -> {
             ConnectionManager mgr = new ConnectionManager(clock);
             int connId = mgr.connect("jdbc:test:idle-validation", "reader", "secret",
                 Map.of(), null, null, 300, false, RecordingDriver.class.getName());
@@ -625,9 +595,7 @@ class ConnectionManagerTest {
             assertTrue(mgr.validatePrimaryIfIdle(connId, 3));
             assertEquals(2, driver.primaryValidationCalls);
             mgr.disconnectAll();
-        } finally {
-            DriverManager.deregisterDriver(driver);
-        }
+        });
     }
 
     @Test
@@ -635,8 +603,7 @@ class ConnectionManagerTest {
         for (Integer threshold : java.util.Arrays.asList(null, 0)) {
             MutableClock clock = new MutableClock();
             RecordingDriver driver = new RecordingDriver();
-            DriverManager.registerDriver(driver);
-            try {
+            withDriver(driver, () -> {
                 ConnectionManager mgr = new ConnectionManager(clock);
                 int connId = mgr.connect("jdbc:test:validation-disabled", "reader", "secret",
                     Map.of(), null, null, threshold, true,
@@ -652,9 +619,7 @@ class ConnectionManagerTest {
                 assertEquals(0, driver.primaryValidationCalls,
                     "authoritative lookup must precede the disabled threshold check");
                 mgr.disconnectAll();
-            } finally {
-                DriverManager.deregisterDriver(driver);
-            }
+            });
         }
     }
 
@@ -666,8 +631,7 @@ class ConnectionManagerTest {
             MutableClock clock = new MutableClock();
             RecordingDriver driver = new RecordingDriver();
             driver.primaryValidationFailure = unsupported;
-            DriverManager.registerDriver(driver);
-            try {
+            withDriver(driver, () -> {
                 ConnectionManager mgr = new ConnectionManager(clock);
                 int connId = mgr.connect("jdbc:test:validation-unsupported", "reader", "secret",
                     Map.of(), null, null, 1, true, RecordingDriver.class.getName());
@@ -677,16 +641,13 @@ class ConnectionManagerTest {
                 assertEquals(1, driver.primaryValidationCalls);
                 assertTrue(mgr.hasConnection(connId));
                 mgr.disconnectAll();
-            } finally {
-                DriverManager.deregisterDriver(driver);
-            }
+            });
         }
 
         MutableClock clock = new MutableClock();
         RecordingDriver driver = new RecordingDriver();
         driver.primaryValidationFailure = new SQLException("generic validation failure", "HY000");
-        DriverManager.registerDriver(driver);
-        try {
+        withDriver(driver, () -> {
             ConnectionManager mgr = new ConnectionManager(clock);
             int connId = mgr.connect("jdbc:test:validation-error", "reader", "secret",
                 Map.of(), null, null, 1, true, RecordingDriver.class.getName());
@@ -698,9 +659,7 @@ class ConnectionManagerTest {
             assertTrue(mgr.hasConnection(connId),
                 "ConnectionManager reports validation; Dispatcher owns poisoning");
             mgr.disconnectAll();
-        } finally {
-            DriverManager.deregisterDriver(driver);
-        }
+        });
     }
 
     @Test
@@ -710,8 +669,7 @@ class ConnectionManagerTest {
                 new AbstractMethodError("legacy isValid"))) {
             RecordingDriver driver = new RecordingDriver();
             driver.metadataValidationFailure = unsupported;
-            DriverManager.registerDriver(driver);
-            try {
+            withDriver(driver, () -> {
                 ConnectionManager mgr = new ConnectionManager();
                 int connId = mgr.connect("jdbc:test:metadata-validation-unsupported",
                     "reader", "secret", Map.of(), null, null, null, true,
@@ -723,9 +681,7 @@ class ConnectionManagerTest {
                 assertSame(metadata, mgr.getMetadata(connId));
                 assertEquals(2, driver.connectCount);
                 mgr.disconnectAll();
-            } finally {
-                DriverManager.deregisterDriver(driver);
-            }
+            });
         }
     }
 
@@ -740,8 +696,7 @@ class ConnectionManagerTest {
     @Test
     void bulkSessionOpensLazilyOnceAndClosesWithTheConnection() throws Exception {
         RecordingDriver driver = new RecordingDriver();
-        DriverManager.registerDriver(driver);
-        try {
+        withDriver(driver, () -> {
             ConnectionManager mgr = new ConnectionManager(Clock.systemUTC(), _product -> true);
             int connId = mgr.connect("jdbc:test:inventory", "scott", "tiger",
                 Map.of(), 7, 11, null, true, RecordingDriver.class.getName());
@@ -756,16 +711,13 @@ class ConnectionManagerTest {
 
             mgr.disconnect(connId);
             assertEquals(3, driver.closedCount, "disconnect closes the bulk session too");
-        } finally {
-            DriverManager.deregisterDriver(driver);
-        }
+        });
     }
 
     @Test
     void bulkSessionStaysClosedForOtherProducts() throws Exception {
         RecordingDriver driver = new RecordingDriver();
-        DriverManager.registerDriver(driver);
-        try {
+        withDriver(driver, () -> {
             ConnectionManager mgr = new ConnectionManager();
             int connId = mgr.connect("jdbc:test:inventory", "scott", "tiger",
                 Map.of(), 7, 11, null, true, RecordingDriver.class.getName());
@@ -773,16 +725,13 @@ class ConnectionManagerTest {
             assertThrows(SQLException.class, () -> mgr.getBulk(connId));
             mgr.disconnect(connId);
             assertEquals(2, driver.closedCount);
-        } finally {
-            DriverManager.deregisterDriver(driver);
-        }
+        });
     }
 
     @Test
     void invalidateBulkIfInvalidDropsOnlyADeadBulkSession() throws Exception {
         RecordingDriver driver = new RecordingDriver();
-        DriverManager.registerDriver(driver);
-        try {
+        withDriver(driver, () -> {
             ConnectionManager mgr = new ConnectionManager(Clock.systemUTC(), _product -> true);
             int connId = mgr.connect("jdbc:test:inventory", "scott", "tiger",
                 Map.of(), 7, 11, null, true, RecordingDriver.class.getName());
@@ -806,17 +755,14 @@ class ConnectionManagerTest {
 
             mgr.disconnect(connId);
             assertEquals(4, driver.closedCount);
-        } finally {
-            DriverManager.deregisterDriver(driver);
-        }
+        });
     }
 
     @Test
     void idleMetadataAndBulkSessionsAreValidatedAfterTheIdleInterval() throws Exception {
         MutableClock clock = new MutableClock();
         RecordingDriver driver = new RecordingDriver();
-        DriverManager.registerDriver(driver);
-        try {
+        withDriver(driver, () -> {
             ConnectionManager mgr = new ConnectionManager(clock, _product -> true);
             int connId = mgr.connect("jdbc:test:idle-sessions", "scott", "tiger",
                 Map.of(), null, null, 300, true, RecordingDriver.class.getName());
@@ -836,17 +782,14 @@ class ConnectionManagerTest {
                     lane + ": an idle session that fails validation is dead");
             }
             mgr.disconnectAll();
-        } finally {
-            DriverManager.deregisterDriver(driver);
-        }
+        });
     }
 
     @Test
     void refusedBulkLogonKeepsListingsOnTheMetadataSession() throws Exception {
         RecordingDriver driver = new RecordingDriver();
         driver.refusedConnectionNumber = 2;
-        DriverManager.registerDriver(driver);
-        try {
+        withDriver(driver, () -> {
             ConnectionManager mgr = new ConnectionManager(Clock.systemUTC(), _product -> true);
             int connId = mgr.connect("jdbc:test:inventory", "scott", "tiger",
                 Map.of(), 7, 11, null, true, RecordingDriver.class.getName());
@@ -860,16 +803,13 @@ class ConnectionManagerTest {
             assertSame(metadata, mgr.getMetadata(connId));
 
             mgr.disconnect(connId);
-        } finally {
-            DriverManager.deregisterDriver(driver);
-        }
+        });
     }
 
     @Test
     void bulkLogonFinishingAfterPoisonDoesNotOutliveTheConnection() throws Exception {
         RecordingDriver driver = new RecordingDriver();
-        DriverManager.registerDriver(driver);
-        try {
+        withDriver(driver, () -> {
             ConnectionManager mgr = new ConnectionManager(Clock.systemUTC(), _product -> true);
             int connId = mgr.connect("jdbc:test:inventory", "scott", "tiger",
                 Map.of(), 7, 11, null, true, RecordingDriver.class.getName());
@@ -889,9 +829,7 @@ class ConnectionManagerTest {
             awaitClosedCount(driver, 3);
             assertEquals(3, driver.closedCount,
                 "the bulk session opened for a poisoned connection must be closed");
-        } finally {
-            DriverManager.deregisterDriver(driver);
-        }
+        });
     }
 
     private static final class RecordingDriver implements Driver {
@@ -951,10 +889,7 @@ class ConnectionManagerTest {
             seenProps = new Properties();
             seenProps.putAll(info);
             if (!metadata) primaryProps = info;
-            return (Connection) Proxy.newProxyInstance(
-                getClass().getClassLoader(),
-                new Class<?>[]{Connection.class},
-                (_proxy, method, args) -> switch (method.getName()) {
+            return proxy(Connection.class, (_proxy, method, args) -> switch (method.getName()) {
                     case "setNetworkTimeout" -> {
                         if (throwOnSetNetworkTimeout) {
                             throw new SQLFeatureNotSupportedException("setNetworkTimeout");
@@ -1053,10 +988,7 @@ class ConnectionManagerTest {
         }
 
         private DatabaseMetaData databaseMetaData() {
-            return (DatabaseMetaData) Proxy.newProxyInstance(
-                getClass().getClassLoader(),
-                new Class<?>[]{DatabaseMetaData.class},
-                (_proxy, method, _args) -> switch (method.getName()) {
+            return proxy(DatabaseMetaData.class, (_proxy, method, _args) -> switch (method.getName()) {
                     case "getDatabaseProductName" -> productName;
                     case "supportsSavepoints" -> savepointsSupported;
                     case "unwrap" -> null;

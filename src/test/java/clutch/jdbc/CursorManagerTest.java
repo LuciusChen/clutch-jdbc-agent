@@ -2,7 +2,6 @@ package clutch.jdbc;
 
 import org.junit.jupiter.api.Test;
 
-import java.lang.reflect.Proxy;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
@@ -11,6 +10,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import static clutch.jdbc.JdbcTestSupport.proxy;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -158,10 +158,7 @@ class CursorManagerTest {
     }
 
     private static Statement mockStatement() {
-        return (Statement) Proxy.newProxyInstance(
-            CursorManagerTest.class.getClassLoader(),
-            new Class<?>[]{Statement.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        return proxy(Statement.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "close" -> null;
                 case "unwrap" -> null;
                 case "isWrapperFor" -> false;
@@ -170,10 +167,7 @@ class CursorManagerTest {
     }
 
     private static Statement closeCountingStatement(AtomicInteger closes) {
-        return (Statement) Proxy.newProxyInstance(
-            CursorManagerTest.class.getClassLoader(),
-            new Class<?>[]{Statement.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        return proxy(Statement.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "close" -> {
                     closes.incrementAndGet();
                     yield null;
@@ -192,20 +186,14 @@ class CursorManagerTest {
     private static ResultSet mockResultSet(List<String> colNames, List<String> colTypes,
                                            List<Object[]> rows, AtomicInteger closes) {
         AtomicInteger rowIndex = new AtomicInteger(-1);
-        ResultSetMetaData meta = (ResultSetMetaData) Proxy.newProxyInstance(
-            CursorManagerTest.class.getClassLoader(),
-            new Class<?>[]{ResultSetMetaData.class},
-            (_proxy, method, args) -> switch (method.getName()) {
+        ResultSetMetaData meta = proxy(ResultSetMetaData.class, (_proxy, method, args) -> switch (method.getName()) {
                 case "getColumnCount" -> colNames.size();
                 case "getColumnLabel" -> colNames.get((int) args[0] - 1);
                 case "getColumnTypeName" -> colTypes.get((int) args[0] - 1);
                 default -> throw new UnsupportedOperationException(method.getName());
             });
 
-        return (ResultSet) Proxy.newProxyInstance(
-            CursorManagerTest.class.getClassLoader(),
-            new Class<?>[]{ResultSet.class},
-            (_proxy, method, args) -> switch (method.getName()) {
+        return proxy(ResultSet.class, (_proxy, method, args) -> switch (method.getName()) {
                 case "getMetaData" -> meta;
                 case "next" -> rowIndex.incrementAndGet() < rows.size();
                 case "getObject" -> {

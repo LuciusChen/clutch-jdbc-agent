@@ -41,6 +41,57 @@ public class Request {
         throw new IllegalArgumentException("Missing or non-string param: " + key);
     }
 
+    /** Return an optional string parameter; missing and explicit null remain null. */
+    public String getOptionalString(String key) {
+        Object value = params.get(key);
+        if (value == null) {
+            return null;
+        }
+        if (value instanceof String string) {
+            return string;
+        }
+        throw new IllegalArgumentException("Non-string param: " + key);
+    }
+
+    /** Return a string parameter, or null for absent/non-string diagnostic context. */
+    public String stringOrNull(String key) {
+        Object value = params.get(key);
+        return value instanceof String string ? string : null;
+    }
+
+    /** Return an optional boolean parameter; missing and explicit null use {@code defaultValue}. */
+    public boolean getBoolean(String key, boolean defaultValue) {
+        Object value = params.get(key);
+        if (value == null) {
+            return defaultValue;
+        }
+        if (value instanceof Boolean bool) {
+            return bool;
+        }
+        throw new IllegalArgumentException("Non-boolean param: " + key);
+    }
+
+    /**
+     * Return an optional bounded {@code fetch-size} parameter; missing uses
+     * {@code defaultValue}, while explicit null or non-integer values fail.
+     */
+    public int getFetchSize(int defaultValue, int maxValue) {
+        if (!params.containsKey("fetch-size")) {
+            return defaultValue;
+        }
+        Object value = params.get("fetch-size");
+        if (!(value instanceof Byte || value instanceof Short
+              || value instanceof Integer || value instanceof Long)) {
+            throw new IllegalArgumentException("Non-integer param: fetch-size");
+        }
+        long fetchSize = ((Number) value).longValue();
+        if (fetchSize < 1 || fetchSize > maxValue) {
+            throw new IllegalArgumentException(
+                "fetch-size must be between 1 and " + maxValue);
+        }
+        return (int) fetchSize;
+    }
+
     /** Return an optional exact integer; missing and explicit null remain null. */
     public Integer getOptionalInt(String key) {
         if (params.get(key) == null) {

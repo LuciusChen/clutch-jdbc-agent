@@ -5,7 +5,6 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 
-import java.lang.reflect.Proxy;
 import java.math.BigDecimal;
 import java.nio.ByteBuffer;
 import java.nio.charset.Charset;
@@ -24,6 +23,7 @@ import java.util.Map;
 import java.util.TimeZone;
 import java.util.stream.Stream;
 
+import static clutch.jdbc.JdbcTestSupport.proxy;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -101,9 +101,7 @@ class TypeConverterTest {
 
     @Test
     void convertPropagatesClobReadFailures() {
-        Clob clob = (Clob) Proxy.newProxyInstance(
-            getClass().getClassLoader(),
-            new Class<?>[]{Clob.class},
+        Clob clob = proxy(Clob.class,
             (_proxy, method, _args) -> switch (method.getName()) {
                 case "length" -> 32L;
                 case "getSubString" -> throw new SQLException("clob preview failed");
@@ -120,9 +118,7 @@ class TypeConverterTest {
 
     @Test
     void convertPropagatesBlobReadFailures() {
-        Blob blob = (Blob) Proxy.newProxyInstance(
-            getClass().getClassLoader(),
-            new Class<?>[]{Blob.class},
+        Blob blob = proxy(Blob.class,
             (_proxy, method, _args) -> switch (method.getName()) {
                 case "length" -> 12L;
                 case "getBytes" -> throw new SQLException("blob read failed");
@@ -249,10 +245,7 @@ class TypeConverterTest {
 
     @Test
     void convertReturnsNullForSqlNull() throws SQLException {
-        ResultSet rs = (ResultSet) Proxy.newProxyInstance(
-            TypeConverterTest.class.getClassLoader(),
-            new Class<?>[]{ResultSet.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        ResultSet rs = proxy(ResultSet.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "getObject" -> null;
                 case "wasNull" -> true;
                 case "unwrap" -> null;
@@ -265,10 +258,7 @@ class TypeConverterTest {
     @Test
     void convertLargeBlobReportsLengthWithoutReadingLocator() throws SQLException {
         long largeSize = 100_000L;
-        Blob blob = (Blob) Proxy.newProxyInstance(
-            TypeConverterTest.class.getClassLoader(),
-            new Class<?>[]{Blob.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        Blob blob = proxy(Blob.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "length" -> largeSize;
                 case "getBytes" -> throw new AssertionError("large locator should stay unread");
                 case "unwrap" -> null;
@@ -317,10 +307,7 @@ class TypeConverterTest {
         Object exotic = new Object() {
             @Override public String toString() { return "exotic-value"; }
         };
-        ResultSet rs = (ResultSet) Proxy.newProxyInstance(
-            TypeConverterTest.class.getClassLoader(),
-            new Class<?>[]{ResultSet.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        ResultSet rs = proxy(ResultSet.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "getObject" -> exotic;
                 case "wasNull" -> false;
                 case "getString" -> "getString-result";
@@ -333,10 +320,7 @@ class TypeConverterTest {
 
     @Test
     void convertReturnsStringWithoutCallingGetStringAgain() throws SQLException {
-        ResultSet rs = (ResultSet) Proxy.newProxyInstance(
-            TypeConverterTest.class.getClassLoader(),
-            new Class<?>[]{ResultSet.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        ResultSet rs = proxy(ResultSet.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "getObject" -> "text-value";
                 case "wasNull" -> false;
                 case "getString" -> throw new AssertionError("string value was read twice");
@@ -351,10 +335,7 @@ class TypeConverterTest {
     @Test
     void convertFreesClobAndBlobLocatorsAfterReading() throws SQLException {
         int[] clobFrees = {0};
-        Clob clob = (Clob) Proxy.newProxyInstance(
-            TypeConverterTest.class.getClassLoader(),
-            new Class<?>[]{Clob.class},
-            (_proxy, method, args) -> switch (method.getName()) {
+        Clob clob = proxy(Clob.class, (_proxy, method, args) -> switch (method.getName()) {
                 case "length" -> 5L;
                 case "getSubString" -> "hello";
                 case "free" -> { clobFrees[0]++; yield null; }
@@ -367,10 +348,7 @@ class TypeConverterTest {
         assertEquals(1, clobFrees[0], "Clob locator must be freed after preview read");
 
         int[] blobFrees = {0};
-        Blob smallBlob = (Blob) Proxy.newProxyInstance(
-            TypeConverterTest.class.getClassLoader(),
-            new Class<?>[]{Blob.class},
-            (_proxy, method, args) -> switch (method.getName()) {
+        Blob smallBlob = proxy(Blob.class, (_proxy, method, args) -> switch (method.getName()) {
                 case "length" -> 4L;
                 case "getBytes" -> new byte[]{1, 2, 3, 4};
                 case "free" -> { blobFrees[0]++; yield null; }
@@ -379,10 +357,7 @@ class TypeConverterTest {
         TypeConverter.convert(resultSetReturning(smallBlob), 1);
         assertEquals(1, blobFrees[0], "inline Blob locator must be freed after reading bytes");
 
-        Blob largeBlob = (Blob) Proxy.newProxyInstance(
-            TypeConverterTest.class.getClassLoader(),
-            new Class<?>[]{Blob.class},
-            (_proxy, method, args) -> switch (method.getName()) {
+        Blob largeBlob = proxy(Blob.class, (_proxy, method, args) -> switch (method.getName()) {
                 case "length" -> (long) TypeConverter.MAX_INLINE_BINARY_BYTES + 1;
                 case "free" -> { blobFrees[0]++; throw new SQLFeatureNotSupportedException("no free"); }
                 default -> throw new UnsupportedOperationException(method.getName());
@@ -395,10 +370,7 @@ class TypeConverterTest {
     }
 
     private static ResultSet resultSetReturning(Object value) {
-        return (ResultSet) Proxy.newProxyInstance(
-            TypeConverterTest.class.getClassLoader(),
-            new Class<?>[]{ResultSet.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
+        return proxy(ResultSet.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "getObject" -> value;
                 case "wasNull" -> false;
                 case "getString" -> value == null ? null : value.toString();
