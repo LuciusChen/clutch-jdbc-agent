@@ -116,8 +116,8 @@ final class MetadataOps {
             case "get-sequences" -> getSequences(req, lane);
             case "get-procedures" -> getProcedures(req, lane);
             case "get-functions" -> getFunctions(req, lane);
-            case "get-procedure-params" -> getProcedureParams(req);
-            case "get-function-params" -> getFunctionParams(req);
+            case "get-procedure-params" -> getRoutineParams(req, true);
+            case "get-function-params" -> getRoutineParams(req, false);
             case "get-object-source" -> getObjectSource(req);
             case "get-object-ddl" -> getObjectDdl(req);
             case "get-triggers" -> getTriggers(req, lane);
@@ -1477,7 +1477,7 @@ final class MetadataOps {
         return routines;
     }
 
-    private Response getProcedureParams(Request req) throws SQLException {
+    private Response getRoutineParams(Request req, boolean procedure) throws SQLException {
         int connId = req.getInt("conn-id");
         String catalog = getOptionalString(req, "catalog");
         String schema = getOptionalString(req, "schema");
@@ -1486,20 +1486,7 @@ final class MetadataOps {
         Connection conn = connMgr.getMetadata(connId);
         List<Map<String, Object>> params = isOracle(conn)
             ? getOracleRoutineParams(conn, schema, name)
-            : getJdbcRoutineParams(conn, catalog, schema, name, identity, true);
-        return Response.ok(req.id, Map.of("params", params));
-    }
-
-    private Response getFunctionParams(Request req) throws SQLException {
-        int connId = req.getInt("conn-id");
-        String catalog = getOptionalString(req, "catalog");
-        String schema = getOptionalString(req, "schema");
-        String name = req.getString("name");
-        String identity = getOptionalString(req, "identity");
-        Connection conn = connMgr.getMetadata(connId);
-        List<Map<String, Object>> params = isOracle(conn)
-            ? getOracleRoutineParams(conn, schema, name)
-            : getJdbcRoutineParams(conn, catalog, schema, name, identity, false);
+            : getJdbcRoutineParams(conn, catalog, schema, name, identity, procedure);
         return Response.ok(req.id, Map.of("params", params));
     }
 

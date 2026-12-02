@@ -1177,17 +1177,7 @@ class DispatcherTest {
                 case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
-        ResultSetMetaData resultMeta = (ResultSetMetaData) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{ResultSetMetaData.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
-                case "getColumnCount" -> 1;
-                case "getColumnLabel" -> "name";
-                case "getColumnTypeName" -> "VARCHAR";
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
-                default -> throw new UnsupportedOperationException(method.getName());
-            });
+        ResultSetMetaData resultMeta = oneColumnMetadata("name", "VARCHAR");
         ResultSet rs = (ResultSet) Proxy.newProxyInstance(
             DispatcherTest.class.getClassLoader(),
             new Class<?>[]{ResultSet.class},
@@ -2701,17 +2691,7 @@ class DispatcherTest {
                 default -> throw new UnsupportedOperationException(method.getName());
             });
 
-        ResultSetMetaData meta = (ResultSetMetaData) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{ResultSetMetaData.class},
-            (_proxy, method, args) -> switch (method.getName()) {
-                case "getColumnCount" -> 1;
-                case "getColumnLabel" -> "id";
-                case "getColumnTypeName" -> "INTEGER";
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
-                default -> throw new UnsupportedOperationException(method.getName());
-            });
+        ResultSetMetaData meta = oneColumnMetadata("id", "INTEGER");
 
         ResultSet blockingRs = (ResultSet) Proxy.newProxyInstance(
             DispatcherTest.class.getClassLoader(),
@@ -2802,17 +2782,7 @@ class DispatcherTest {
                 default -> throw new UnsupportedOperationException(method.getName());
             });
 
-        ResultSetMetaData meta = (ResultSetMetaData) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{ResultSetMetaData.class},
-            (_proxy, method, args) -> switch (method.getName()) {
-                case "getColumnCount" -> 1;
-                case "getColumnLabel" -> "id";
-                case "getColumnTypeName" -> "INTEGER";
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
-                default -> throw new UnsupportedOperationException(method.getName());
-            });
+        ResultSetMetaData meta = oneColumnMetadata("id", "INTEGER");
 
         ResultSet blockingRs = (ResultSet) Proxy.newProxyInstance(
             DispatcherTest.class.getClassLoader(),
@@ -2903,17 +2873,7 @@ class DispatcherTest {
                 case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
-        ResultSetMetaData meta = (ResultSetMetaData) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{ResultSetMetaData.class},
-            (_proxy, method, _args) -> switch (method.getName()) {
-                case "getColumnCount" -> 1;
-                case "getColumnLabel" -> "id";
-                case "getColumnTypeName" -> "INTEGER";
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
-                default -> throw new UnsupportedOperationException(method.getName());
-            });
+        ResultSetMetaData meta = oneColumnMetadata("id", "INTEGER");
         ResultSet rs = (ResultSet) Proxy.newProxyInstance(
             DispatcherTest.class.getClassLoader(),
             new Class<?>[]{ResultSet.class},
@@ -3042,17 +3002,7 @@ class DispatcherTest {
         boolean[] statementClosed = {false};
         boolean[] resultSetClosed = {false};
 
-        ResultSetMetaData meta = (ResultSetMetaData) Proxy.newProxyInstance(
-            DispatcherTest.class.getClassLoader(),
-            new Class<?>[]{ResultSetMetaData.class},
-            (_proxy, method, args) -> switch (method.getName()) {
-                case "getColumnCount" -> 1;
-                case "getColumnLabel" -> "id";
-                case "getColumnTypeName" -> "INTEGER";
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
-                default -> throw new UnsupportedOperationException(method.getName());
-            });
+        ResultSetMetaData meta = oneColumnMetadata("id", "INTEGER");
 
         ResultSet blockingRs = (ResultSet) Proxy.newProxyInstance(
             DispatcherTest.class.getClassLoader(),
