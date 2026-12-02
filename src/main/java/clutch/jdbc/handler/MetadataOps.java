@@ -36,6 +36,11 @@ final class MetadataOps {
         T map(ResultSet rs) throws SQLException;
     }
 
+    @FunctionalInterface
+    private interface RowConsumer {
+        void accept(ResultSet rs) throws SQLException;
+    }
+
     static final Set<String> SUPPORTED_OPS = Set.of(
         "get-schemas", "set-current-schema", "get-tables", "search-tables",
         "get-columns", "search-columns", "describe-source-columns", "get-primary-keys", "get-foreign-keys",
@@ -449,19 +454,18 @@ final class MetadataOps {
             };
         }
         LinkedHashMap<String, Map<String, Object>> tablesByName = new LinkedHashMap<>();
-        for (Map<String, Object> row : queryOracleList(conn, sql, rs -> {
+        forEachOracleRow(conn, sql, rs -> {
             String name = rs.getString("object_name");
-            String rowOwner = Objects.toString(rs.getString("owner"), "");
-            String sourceOwner = Objects.toString(rs.getString("source_owner"), rowOwner);
-            return Map.<String, Object>of(
-                "name", name,
-                "type", rs.getString("object_type"),
-                "schema", rowOwner,
-                "source-schema", sourceOwner
-            );
-        }, params)) {
-            tablesByName.putIfAbsent((String) row.get("name"), row);
-        }
+            if (!tablesByName.containsKey(name)) {
+                String rowOwner = Objects.toString(rs.getString("owner"), "");
+                String sourceOwner = Objects.toString(rs.getString("source_owner"), rowOwner);
+                tablesByName.put(name, Map.of(
+                    "name", name,
+                    "type", rs.getString("object_type"),
+                    "schema", rowOwner,
+                    "source-schema", sourceOwner));
+            }
+        }, params);
         return new ArrayList<>(tablesByName.values());
     }
 
@@ -550,15 +554,23 @@ final class MetadataOps {
                                                                     String columnPattern)
             throws SQLException {
         LinkedHashMap<String, Map<String, Object>> colsByName = new LinkedHashMap<>();
-        for (Map<String, Object> column : queryOracleList(conn, """
+        forEachOracleRow(conn, """
             SELECT column_name, data_type, nullable, data_default, column_id
             FROM all_tab_columns
             WHERE table_name = ?
               AND column_name LIKE ?
             ORDER BY owner, column_id
-            """, this::oracleColumnRow, upper(table), columnPattern)) {
-            colsByName.putIfAbsent((String) column.get("name"), column);
-        }
+            """, rs -> {
+            String name = rs.getString("column_name");
+            if (!colsByName.containsKey(name)) {
+                colsByName.put(name, columnMap(
+                    name,
+                    rs.getString("data_type"),
+                    !"N".equalsIgnoreCase(rs.getString("nullable")),
+                    rs.getString("data_default"),
+                    rs.getInt("column_id")));
+            }
+        }, upper(table), columnPattern);
         return new ArrayList<>(colsByName.values());
     }
 
@@ -1552,6 +1564,19 @@ final class MetadataOps {
         params[0] = os.owner();
         System.arraycopy(args, 0, params, 1, args.length);
         return queryOracleList(conn, allSql, mapper, params);
+    }
+
+    private void forEachOracleRow(Connection conn, String sql,
+                                  RowConsumer consumer, String... params)
+            throws SQLException {
+        try (PreparedStatement ps = prepareOracleStatement(conn, sql)) {
+            bindStrings(ps, params);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    consumer.accept(rs);
+                }
+            }
+        }
     }
 
     private <T> List<T> queryOracleList(Connection conn, String sql,
