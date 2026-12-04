@@ -11,7 +11,6 @@ import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.sql.*;
 import java.time.LocalDateTime;
-import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
 import java.util.Arrays;
 import java.util.Base64;
@@ -37,8 +36,6 @@ public class TypeConverter {
         List.of(StandardCharsets.UTF_8, Charset.forName("GB18030"));
     private static final DateTimeFormatter TIMESTAMP_FORMATTER =
         DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
-    private static final DateTimeFormatter TIME_FORMATTER =
-        DateTimeFormatter.ofPattern("HH:mm:ss");
 
     /**
      * Preserve a bounded byte prefix and any complete structured text.
@@ -130,7 +127,18 @@ public class TypeConverter {
         // Note: Oracle DATE has a time component; getTimestamp() is safer than getDate().
         if (val instanceof Timestamp) return formatTimestamp((Timestamp) val);
         if (val instanceof Date) return ((Date) val).toLocalDate().toString();
-        if (val instanceof Time) return formatTime((Time) val);
+        if (val instanceof Time) {
+            // java.sql.Time has already lost the fraction. Read it from the result.
+            String time = rs.getString(col);
+            int dot = time.indexOf('.');
+            if (dot < 0) return time;
+            int fractionEnd = dot + 1;
+            while (fractionEnd < time.length() && Character.isDigit(time.charAt(fractionEnd))) fractionEnd++;
+            int end = fractionEnd;
+            while (end > dot + 1 && time.charAt(end - 1) == '0') end--;
+            if (end == fractionEnd) return time;
+            return time.substring(0, end == dot + 1 ? dot : end) + time.substring(fractionEnd);
+        }
 
         // Bound large-object reads and free temporary LOB locators immediately.
         if (val instanceof Clob) {
@@ -185,15 +193,8 @@ public class TypeConverter {
 
     private static String formatTimestamp(Timestamp value) {
         LocalDateTime timestamp = value.toLocalDateTime();
-        return formatFractionalValue(TIMESTAMP_FORMATTER.format(timestamp), timestamp.getNano());
-    }
-
-    private static String formatTime(Time value) {
-        LocalTime time = value.toLocalTime();
-        return formatFractionalValue(TIME_FORMATTER.format(time), time.getNano());
-    }
-
-    private static String formatFractionalValue(String base, int nanos) {
+        String base = TIMESTAMP_FORMATTER.format(timestamp);
+        int nanos = timestamp.getNano();
         if (nanos == 0) {
             return base;
         }
@@ -201,10 +202,9 @@ public class TypeConverter {
         // String.replaceFirst would parse a format spec and compile a Pattern
         // for every fractional value on the row hot path.
         char[] digits = new char[9];
-        int rest = nanos;
         for (int i = 8; i >= 0; i--) {
-            digits[i] = (char) ('0' + rest % 10);
-            rest /= 10;
+            digits[i] = (char) ('0' + nanos % 10);
+            nanos /= 10;
         }
         int end = 9;
         while (end > 1 && digits[end - 1] == '0') {

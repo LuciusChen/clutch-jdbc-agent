@@ -16,8 +16,6 @@ import java.sql.DriverManager;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
-import java.sql.Time;
-import java.sql.Timestamp;
 import java.util.Base64;
 import java.util.Map;
 import java.util.TimeZone;
@@ -154,38 +152,43 @@ class TypeConverterTest {
     }
 
     @Test
-    void convertKeepsTimestampInLocalWallClockFormat() throws SQLException {
+    void convertPreservesWallClockTimeAndOffset() throws SQLException {
         TimeZone original = TimeZone.getDefault();
         TimeZone.setDefault(TimeZone.getTimeZone("Asia/Shanghai"));
-        try {
-            Object converted = TypeConverter.convert(
-                resultSetReturning(Timestamp.valueOf("2024-06-28 19:30:00")),
-                1);
-            assertEquals("2024-06-28 19:30:00", converted);
+        String url = System.getenv().getOrDefault("TEST_POSTGRES_URL", "jdbc:h2:mem:temporal");
+        try (var conn = DriverManager.getConnection(url);
+             var stmt = conn.createStatement();
+             var rs = stmt.executeQuery("SELECT TIMESTAMP '2024-06-28 19:30:00', "
+                     + "TIME WITH TIME ZONE '09:30:17.654321+05:30'")) {
+            assertTrue(rs.next());
+            assertEquals("2024-06-28 19:30:00", TypeConverter.convert(rs, 1));
+            assertEquals("09:30:17.654321+05:30", TypeConverter.convert(rs, 2));
         } finally {
             TimeZone.setDefault(original);
         }
-    }
-
-    @Test
-    void convertPreservesNonZeroTimestampFractionWithoutTrailingZeros() throws SQLException {
-        Object converted = TypeConverter.convert(
-            resultSetReturning(Timestamp.valueOf("2024-06-28 19:30:00.120000000")),
-            1);
-        assertEquals("2024-06-28 19:30:00.12", converted);
     }
 
     @ParameterizedTest
     @MethodSource("fractionalSecondBoundaries")
     void convertTrimsFractionalSecondsAcrossNanoBoundaries(String timestamp, String expected)
             throws SQLException {
-        assertEquals(expected,
-            TypeConverter.convert(resultSetReturning(Timestamp.valueOf(timestamp)), 1));
+        try (var conn = DriverManager.getConnection("jdbc:h2:mem:temporal");
+             var stmt = conn.prepareStatement(
+                     "SELECT ts, CAST(ts AS TIME(9)) FROM (VALUES (CAST(? AS TIMESTAMP(9)))) t(ts)")) {
+            stmt.setString(1, timestamp);
+            try (var rs = stmt.executeQuery()) {
+                assertTrue(rs.next());
+                assertEquals(expected, TypeConverter.convert(rs, 1));
+                assertEquals(expected.substring(11), TypeConverter.convert(rs, 2));
+            }
+        }
     }
 
     static Stream<Arguments> fractionalSecondBoundaries() {
         return Stream.of(
-            Arguments.of("2024-06-28 19:30:00", "2024-06-28 19:30:00"),
+            Arguments.of("2024-06-28 14:30:00", "2024-06-28 14:30:00"),
+            Arguments.of("2024-06-28 00:00:00", "2024-06-28 00:00:00"),
+            Arguments.of("2024-06-28 19:30:00.120000000", "2024-06-28 19:30:00.12"),
             Arguments.of("2024-06-28 19:30:00.000000001", "2024-06-28 19:30:00.000000001"),
             Arguments.of("2024-06-28 19:30:00.0000001", "2024-06-28 19:30:00.0000001"),
             Arguments.of("2024-06-28 19:30:00.5", "2024-06-28 19:30:00.5"),
@@ -236,10 +239,7 @@ class TypeConverterTest {
             Arguments.of(new BigDecimal("1E+10"), "10000000000"),
             // Date → local date string
             Arguments.of(Date.valueOf("2024-03-15"), "2024-03-15"),
-            Arguments.of(Date.valueOf("1970-01-01"), "1970-01-01"),
-            // Time → wall-clock string
-            Arguments.of(Time.valueOf("14:30:00"), "14:30:00"),
-            Arguments.of(Time.valueOf("00:00:00"), "00:00:00")
+            Arguments.of(Date.valueOf("1970-01-01"), "1970-01-01")
         );
     }
 
