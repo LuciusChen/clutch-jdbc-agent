@@ -6,6 +6,7 @@ import clutch.jdbc.model.Response;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.BufferedOutputStream;
@@ -557,66 +558,57 @@ class AgentProtocolIntegrationTest {
     }
 
     @Test
+    @Timeout(10)
     void forceDisconnectBypassesAStuckConnectionLock() throws Exception {
         Class.forName("org.h2.Driver");
         ObjectMapper mapper = new ObjectMapper();
         ConnectionManager connections = new ConnectionManager();
         Dispatcher dispatcher = new Dispatcher(connections, new CursorManager());
-        Thread stuck = null;
-        try {
+        ExecutorService pool = Agent.newRequestPool();
+        String url = "jdbc:h2:mem:forcedisc;LOCK_TIMEOUT=10000";
+        try (var blocker = java.sql.DriverManager.getConnection(url, "sa", "");
+             var sql = blocker.createStatement()) {
             JsonNode connect = roundTrip(mapper, dispatcher, """
                 {"id":1,"op":"connect","params":{
-                  "url":"jdbc:h2:mem:forcedisc;DB_CLOSE_DELAY=-1",
-                  "driver-class":"org.h2.Driver",
-                  "user":"sa","password":"","auto-commit":true,
-                  "validate-after-idle-seconds":300}}
-                """);
-            assertTrue(connect.path("ok").asBoolean());
+                  "url":"%s","driver-class":"org.h2.Driver",
+                  "user":"sa","password":"","auto-commit":true}}
+                """.formatted(url));
+            assertTrue(connect.path("ok").asBoolean(), connect::toString);
             int connId = connect.path("result").path("conn-id").asInt();
 
-            assertTrue(roundTrip(mapper, dispatcher, """
+            sql.execute("CREATE TABLE orders (id INT PRIMARY KEY, status VARCHAR)");
+            sql.execute("INSERT INTO orders VALUES (1, 'pending')");
+            blocker.setAutoCommit(false);
+            sql.execute("SELECT * FROM orders WHERE id = 1 FOR UPDATE");
+
+            var update = pool.submit(() -> roundTrip(mapper, dispatcher, """
                 {"id":2,"op":"execute","params":{"conn-id":%d,
-                  "sql":"CREATE ALIAS IF NOT EXISTS SLEEP FOR 'java.lang.Thread.sleep(long)'"}}
-                """.formatted(connId)).path("ok").asBoolean());
-
-            // Occupy the foreground lock the way a stuck JDBC call would.
-            java.util.concurrent.CountDownLatch entered =
-                new java.util.concurrent.CountDownLatch(1);
-            stuck = new Thread(() -> {
-                entered.countDown();
-                try {
-                    roundTrip(mapper, dispatcher, """
-                        {"id":3,"op":"execute","params":{"conn-id":%d,
-                          "sql":"SELECT SLEEP(3000)"}}
-                        """.formatted(connId));
-                } catch (Exception ignored) {
-                    // The forced close is expected to fail this call.
+                  "sql":"UPDATE orders SET status = 'paid' WHERE id = 1"}}
+                """.formatted(connId)));
+            // Wait for H2 to confirm the agent is blocked on this session's row lock.
+            while (true) {
+                try (var waiting = sql.executeQuery(
+                        "SELECT 1 FROM INFORMATION_SCHEMA.SESSIONS WHERE BLOCKER_ID = SESSION_ID()")) {
+                    if (waiting.next()) break;
                 }
-            }, "stuck-jdbc-call");
-            stuck.setDaemon(true);
-            stuck.start();
-            assertTrue(entered.await(2, java.util.concurrent.TimeUnit.SECONDS));
-            Thread.sleep(300); // let the execute reach the driver
+                if (update.isDone()) {
+                    throw new AssertionError("Update did not block: " + update.get());
+                }
+                Thread.sleep(10);
+            }
 
-            // The ordinary disconnect would block behind the lock; the
-            // forced one must return promptly and drop the session.
-            long start = System.nanoTime();
-            JsonNode forced = roundTrip(mapper, dispatcher, """
-                {"id":4,"op":"force-disconnect","params":{"conn-id":%d}}
-                """.formatted(connId));
-            long elapsedMillis = (System.nanoTime() - start) / 1_000_000;
-            assertTrue(forced.path("ok").asBoolean());
-            assertTrue(elapsedMillis < 2000,
-                "force-disconnect blocked for " + elapsedMillis + "ms");
+            JsonNode forced = pool.submit(() -> roundTrip(mapper, dispatcher, """
+                {"id":3,"op":"force-disconnect","params":{"conn-id":%d}}
+                """.formatted(connId))).get(2, TimeUnit.SECONDS);
+            assertTrue(forced.path("ok").asBoolean(), forced::toString);
             assertFalse(connections.hasConnection(connId));
 
             // Idempotent for connections that are already gone.
             assertTrue(roundTrip(mapper, dispatcher, """
-                {"id":5,"op":"force-disconnect","params":{"conn-id":%d}}
+                {"id":4,"op":"force-disconnect","params":{"conn-id":%d}}
                 """.formatted(connId)).path("ok").asBoolean());
         } finally {
-            // The wedged call sleeps out on its own daemon thread; waiting
-            // for it would only bill the test for the prop's duration.
+            pool.shutdownNow();
             connections.disconnectAll();
             dispatcher.shutdown();
         }

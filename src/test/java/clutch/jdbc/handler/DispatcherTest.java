@@ -522,12 +522,12 @@ class DispatcherTest {
     @Test
     void getSchemasUsesMetadataConnection() throws Exception {
         RecordingConnectionManager connMgr = new RecordingConnectionManager();
-        connMgr.connection = proxy(Connection.class, (_proxy, method, _args) -> switch (method.getName()) {
-                case "getMetaData" -> throw new AssertionError("primary connection should not serve metadata");
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
-                default -> throw new UnsupportedOperationException(method.getName());
-            });
+        connMgr.connection = proxy(Connection.class, (_proxy, method, _args) -> {
+            if (method.getName().equals("getMetaData")) {
+                throw new AssertionError("primary connection should not serve metadata");
+            }
+            throw new UnsupportedOperationException(method.getName());
+        });
         connMgr.metadataConnection = metadataConnectionWithSchemas(List.of("APP", "REPORTING"));
         Response response = dispatch(connMgr, 11, "get-schemas", "conn-id", 7);
 
@@ -789,14 +789,11 @@ class DispatcherTest {
         Connection okConn = proxyConnection(new RecordingStatementHandler());
         Statement failingStmt = proxy(Statement.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "setQueryTimeout", "close", "unwrap" -> null;
-                case "isWrapperFor" -> false;
                 case "execute" -> throw new SQLException("Session killed by server", "S0001", 50000);
                 default -> throw new UnsupportedOperationException(method.getName());
             });
         Connection failingConn = proxy(Connection.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "createStatement" -> failingStmt;
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
 
@@ -882,18 +879,14 @@ class DispatcherTest {
                                             }
                                             case "wasNull" -> lastValue == null;
                                             case "close", "unwrap" -> null;
-                                            case "isWrapperFor" -> false;
                                             default -> throw new UnsupportedOperationException(m.getName());
                                         };
                                     }
                                 });
                             case "close", "unwrap" -> null;
-                            case "isWrapperFor" -> false;
                             default -> throw new UnsupportedOperationException(psMethod.getName());
                         });
                 }
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
 
@@ -922,8 +915,6 @@ class DispatcherTest {
     private static Connection connectionWithMetadata(DatabaseMetaData meta) {
         return proxy(Connection.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "getMetaData" -> meta;
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
     }
@@ -934,8 +925,6 @@ class DispatcherTest {
                 case "getIndexInfo" -> resultSet(
                     List.of("TYPE", "INDEX_NAME", "TABLE_NAME", "NON_UNIQUE"), List.of());
                 case "getDatabaseProductName" -> "Test";
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
         return connectionWithMetadata(meta);
@@ -1049,8 +1038,6 @@ class DispatcherTest {
                     throw failure;
                 }
                 case "getDatabaseProductName" -> "Test";
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
         return connectionWithMetadata(meta);
@@ -1068,8 +1055,6 @@ class DispatcherTest {
                         List.of());
                 }
                 case "getDatabaseProductName" -> "Test";
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
         return connectionWithMetadata(meta);
@@ -1145,8 +1130,6 @@ class DispatcherTest {
         CountDownLatch cursorAdvanced = new CountDownLatch(1);
         Statement stmt = proxy(Statement.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "close" -> null;
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
         ResultSetMetaData resultMeta = oneColumnMetadata("name", "VARCHAR");
@@ -1157,8 +1140,6 @@ class DispatcherTest {
                     yield false;
                 }
                 case "close" -> null;
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
         CursorManager cursorMgr = new CursorManager();
@@ -1207,14 +1188,10 @@ class DispatcherTest {
                     yield null;
                 }
                 case "close" -> null;
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
         connMgr.connection = proxy(Connection.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "createStatement" -> foregroundStmt;
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
         Statement metadataStmt = proxy(Statement.class, (_proxy, method, _args) -> switch (method.getName()) {
@@ -1223,8 +1200,6 @@ class DispatcherTest {
                     yield null;
                 }
                 case "close" -> null;
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
         ResultSetMetaData meta = oneColumnMetadata("name", "VARCHAR");
@@ -1236,8 +1211,6 @@ class DispatcherTest {
                     yield false;
                 }
                 case "close" -> null;
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
         CursorManager cursorMgr = new CursorManager();
@@ -1290,8 +1263,6 @@ class DispatcherTest {
             CountDownLatch releaseCursorClose = new CountDownLatch(1);
             Statement stmt = proxy(Statement.class, (_proxy, method, _args) -> switch (method.getName()) {
                     case "close" -> null;
-                    case "unwrap" -> null;
-                    case "isWrapperFor" -> false;
                     default -> throw new UnsupportedOperationException(method.getName());
                 });
             ResultSetMetaData meta = oneColumnMetadata("name", "VARCHAR");
@@ -1310,8 +1281,6 @@ class DispatcherTest {
                         }
                         yield null;
                     }
-                    case "unwrap" -> null;
-                    case "isWrapperFor" -> false;
                     default -> throw new UnsupportedOperationException(method.getName());
                 });
             CursorManager cursorMgr = new CursorManager();
@@ -1354,8 +1323,6 @@ class DispatcherTest {
             RecordingConnectionManager connMgr = new RecordingConnectionManager();
             Statement stmt = proxy(Statement.class, (_proxy, method, _args) -> switch (method.getName()) {
                     case "close" -> null;
-                    case "unwrap" -> null;
-                    case "isWrapperFor" -> false;
                     default -> throw new UnsupportedOperationException(method.getName());
                 });
             ResultSetMetaData meta = oneColumnMetadata("id", "INTEGER");
@@ -1366,8 +1333,6 @@ class DispatcherTest {
                         new SQLException("generic JDBC transport failure", "08000"));
                     case "close" -> throw new AssertionError(
                         "fatal cursor resources must be abandoned, not closed inline");
-                    case "unwrap" -> null;
-                    case "isWrapperFor" -> false;
                     default -> throw new UnsupportedOperationException(method.getName());
                 });
             CursorManager cursorMgr = new CursorManager();
@@ -1496,8 +1461,6 @@ class DispatcherTest {
                     yield false;
                 }
                 case "close", "setFetchSize" -> null;
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
     }
@@ -1509,8 +1472,6 @@ class DispatcherTest {
                     yield null;
                 }
                 case "cancel", "setQueryTimeout" -> null;
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
     }
@@ -1744,15 +1705,11 @@ class DispatcherTest {
                 case "getWarnings" -> null;
                 case "getResultSet"    -> throw new java.sql.SQLException("simulated rs failure");
                 case "close"           -> { closed[0] = true; yield null; }
-                case "unwrap"          -> null;
-                case "isWrapperFor"    -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
         connMgr.connection = proxy(Connection.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "isValid"         -> true;
                 case "createStatement" -> failingStmt;
-                case "unwrap"          -> null;
-                case "isWrapperFor"    -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
         Response response = dispatch(connMgr, 99, "execute", "conn-id", 7, "sql", "SELECT 1");
@@ -1774,8 +1731,6 @@ class DispatcherTest {
                 }
                 case "createStatement" -> throw new java.sql.SQLRecoverableException(
                     "No more data to read from socket", "08000", 17410);
-                case "unwrap"       -> null;
-                case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
         Response response = dispatch(connMgr, 19, "execute",
@@ -1790,13 +1745,12 @@ class DispatcherTest {
         assertTrue(connMgr.disconnected, "SQLState 08 must poison the logical connection");
 
         RecordingConnectionManager stateConnMgr = new RecordingConnectionManager();
-        stateConnMgr.connection = proxy(Connection.class, (_proxy, method, _args) -> switch (method.getName()) {
-                case "createStatement" -> throw new SQLException(
-                    "transport disconnected", "08000");
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
-                default -> throw new UnsupportedOperationException(method.getName());
-            });
+        stateConnMgr.connection = proxy(Connection.class, (_proxy, method, _args) -> {
+            if (method.getName().equals("createStatement")) {
+                throw new SQLException("transport disconnected", "08000");
+            }
+            throw new UnsupportedOperationException(method.getName());
+        });
 
         Response stateResponse = dispatch(stateConnMgr, 191, "execute",
             "conn-id", 7, "sql", "SELECT 1 FROM dual");
@@ -1807,12 +1761,12 @@ class DispatcherTest {
         wrapper.setNextException(new SQLException(
             "ORA-12592: TNS:bad packet", "66000", 12592));
         RecordingConnectionManager oracleConnMgr = new RecordingConnectionManager();
-        oracleConnMgr.connection = proxy(Connection.class, (_proxy, method, _args) -> switch (method.getName()) {
-                case "createStatement" -> throw wrapper;
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
-                default -> throw new UnsupportedOperationException(method.getName());
-            });
+        oracleConnMgr.connection = proxy(Connection.class, (_proxy, method, _args) -> {
+            if (method.getName().equals("createStatement")) {
+                throw wrapper;
+            }
+            throw new UnsupportedOperationException(method.getName());
+        });
 
         Response oracleResponse = dispatch(
             oracleConnMgr, 190, "execute", "conn-id", 7, "sql", "SELECT 1 FROM dual");
@@ -1828,15 +1782,13 @@ class DispatcherTest {
         connMgr.primaryValidationResult = false;
         connMgr.primaryValidationFailure = validationFailure;
         boolean[] statementCreated = {false};
-        connMgr.connection = proxy(Connection.class, (_proxy, method, _args) -> switch (method.getName()) {
-                case "createStatement", "prepareStatement" -> {
-                    statementCreated[0] = true;
-                    throw new SQLException("statement must not be created during failed preflight");
-                }
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
-                default -> throw new UnsupportedOperationException(method.getName());
-            });
+        connMgr.connection = proxy(Connection.class, (_proxy, method, _args) -> {
+            if (method.getName().equals("createStatement") || method.getName().equals("prepareStatement")) {
+                statementCreated[0] = true;
+                throw new SQLException("statement must not be created during failed preflight");
+            }
+            throw new UnsupportedOperationException(method.getName());
+        });
         Request request = request(824, op,
             "conn-id", 7,
             "sql", "UPDATE demo SET x = 1");
@@ -1867,14 +1819,13 @@ class DispatcherTest {
     void postPreflightStatementFailureIsNeverMarkedNotStarted(String op) throws Exception {
         RecordingConnectionManager connMgr = new RecordingConnectionManager();
         connMgr.primaryValidationResult = true;
-        connMgr.connection = proxy(Connection.class, (_proxy, method, _args) -> switch (method.getName()) {
-                case "createStatement", "prepareStatement" ->
-                    throw new java.sql.SQLRecoverableException(
-                        "transport lost after preflight", "08000");
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
-                default -> throw new UnsupportedOperationException(method.getName());
-            });
+        connMgr.connection = proxy(Connection.class, (_proxy, method, _args) -> {
+            if (method.getName().equals("createStatement") || method.getName().equals("prepareStatement")) {
+                throw new java.sql.SQLRecoverableException(
+                    "transport lost after preflight", "08000");
+            }
+            throw new UnsupportedOperationException(method.getName());
+        });
         Request request = request(827, op,
             "conn-id", 7,
             "sql", "UPDATE demo SET x = 1");
@@ -1984,8 +1935,6 @@ class DispatcherTest {
                     emptyBlobLifecycle.add("closeStatement");
                     yield null;
                 }
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
         connMgr.connection = proxy(Connection.class, (_proxy, method, _args) -> switch (method.getName()) {
@@ -1994,8 +1943,6 @@ class DispatcherTest {
                     emptyBlobLifecycle.add("createBlob");
                     yield emptyBlob;
                 }
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
         Dispatcher dispatcher = new Dispatcher(connMgr, new CursorManager());
@@ -2068,15 +2015,11 @@ class DispatcherTest {
                     closeCalls.incrementAndGet();
                     yield null;
                 }
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
         connMgr.connection = proxy(Connection.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "prepareStatement" -> statement;
                 case "createBlob" -> emptyBlob;
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
         Dispatcher dispatcher = new Dispatcher(connMgr, new CursorManager());
@@ -2129,15 +2072,11 @@ class DispatcherTest {
                 }
                 case "getWarnings" -> null;
                 case "getUpdateCount" -> 1;
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
         connMgr.connection = proxy(Connection.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "prepareStatement" -> statement;
                 case "createBlob" -> emptyBlob;
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
         Dispatcher dispatcher = new Dispatcher(connMgr, new CursorManager());
@@ -2230,13 +2169,13 @@ class DispatcherTest {
     @Test
     void invalidatedConnectionStaysMarkedWithoutLeakingRequestState() throws Exception {
         RecordingConnectionManager connMgr = new RecordingConnectionManager();
-        connMgr.connection = proxy(Connection.class, (_proxy, method, _args) -> switch (method.getName()) {
-                case "createStatement" -> throw new java.sql.SQLRecoverableException(
+        connMgr.connection = proxy(Connection.class, (_proxy, method, _args) -> {
+            if (method.getName().equals("createStatement")) {
+                throw new java.sql.SQLRecoverableException(
                     "primary connection lost", "08000", 17410);
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
-                default -> throw new UnsupportedOperationException(method.getName());
-            });
+            }
+            throw new UnsupportedOperationException(method.getName());
+        });
         Dispatcher dispatcher = new Dispatcher(connMgr, new CursorManager());
         try {
             Response first = dispatcher.dispatch(request(
@@ -2271,15 +2210,11 @@ class DispatcherTest {
                 }
                 case "cancel" -> { cancelled[0] = true; yield null; }
                 case "close"  -> { closed[0] = true; yield null; }
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
         connMgr.connection = proxy(Connection.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "isValid"         -> true;
                 case "createStatement" -> blockingStmt;
-                case "unwrap"          -> null;
-                case "isWrapperFor"    -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
         long start = System.currentTimeMillis();
@@ -2320,14 +2255,10 @@ class DispatcherTest {
                 case "cancel", "close" -> null;
                 case "getWarnings" -> null;
                 case "getUpdateCount" -> 0;
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
         connMgr.connection = proxy(Connection.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "createStatement" -> blockingStmt;
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
         Dispatcher dispatcher = new Dispatcher(connMgr, new CursorManager());
@@ -2366,15 +2297,11 @@ class DispatcherTest {
                 case "getWarnings" -> null;
                 case "getUpdateCount"  -> 0;
                 case "close"           -> null;
-                case "unwrap"          -> null;
-                case "isWrapperFor"    -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
         connMgr.connection = proxy(Connection.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "isValid"         -> true;
                 case "createStatement" -> timedStmt;
-                case "unwrap"          -> null;
-                case "isWrapperFor"    -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
         Response response = dispatch(connMgr, 21, "execute",
@@ -2411,8 +2338,6 @@ class DispatcherTest {
                     yield null;
                 }
                 case "close" -> null;
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
 
@@ -2423,8 +2348,6 @@ class DispatcherTest {
         connMgr.connection = proxy(Connection.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "isValid" -> true;
                 case "createStatement" -> statements[nextStatement[0]++];
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
 
@@ -2488,14 +2411,10 @@ class DispatcherTest {
                         yield null;
                     }
                     case "close" -> null;
-                    case "unwrap" -> null;
-                    case "isWrapperFor" -> false;
                     default -> throw new UnsupportedOperationException(method.getName());
                 });
             connMgr.connection = proxy(Connection.class, (_proxy, method, _args) -> switch (method.getName()) {
                     case "createStatement" -> stmt;
-                    case "unwrap" -> null;
-                    case "isWrapperFor" -> false;
                     default -> throw new UnsupportedOperationException(method.getName());
                 });
             Dispatcher dispatcher = new Dispatcher(connMgr, new CursorManager());
@@ -2542,8 +2461,6 @@ class DispatcherTest {
                     yield null;
                 }
                 case "close" -> null;
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
 
@@ -2559,8 +2476,6 @@ class DispatcherTest {
                     throw new java.sql.SQLException("Query cancelled");
                 }
                 case "close" -> null;
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
 
@@ -2569,8 +2484,6 @@ class DispatcherTest {
         connMgr.connection = proxy(Connection.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "isValid" -> true;
                 case "createStatement" -> followupStmt.proxy();
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
 
@@ -2624,8 +2537,6 @@ class DispatcherTest {
                     statementClosed[0] = true;
                     yield null;
                 }
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
 
@@ -2645,8 +2556,6 @@ class DispatcherTest {
                     resultSetClosed[0] = true;
                     yield null;
                 }
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
 
@@ -2655,8 +2564,6 @@ class DispatcherTest {
         connMgr.connection = proxy(Connection.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "isValid" -> true;
                 case "createStatement" -> followupStmt.proxy();
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
 
@@ -2707,8 +2614,6 @@ class DispatcherTest {
         CountDownLatch releaseDriver = new CountDownLatch(1);
         Statement stmt = proxy(Statement.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "cancel", "close" -> null;
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
         ResultSetMetaData meta = oneColumnMetadata("id", "INTEGER");
@@ -2726,8 +2631,6 @@ class DispatcherTest {
                     yield false;
                 }
                 case "close" -> null;
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
         CursorManager cursorMgr = new CursorManager();
@@ -2768,8 +2671,6 @@ class DispatcherTest {
         CountDownLatch releaseDriver = new CountDownLatch(1);
         Statement stmt = proxy(Statement.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "cancel", "close" -> null;
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
         ResultSetMetaData meta = oneColumnMetadata("name", "VARCHAR");
@@ -2787,8 +2688,6 @@ class DispatcherTest {
                     yield false;
                 }
                 case "close" -> null;
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
         CursorManager cursorMgr = new CursorManager();
@@ -2850,8 +2749,6 @@ class DispatcherTest {
                     resultSetClosed[0] = true;
                     yield null;
                 }
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
 
@@ -2869,8 +2766,6 @@ class DispatcherTest {
                     statementClosed[0] = true;
                     yield null;
                 }
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
         createdStatement[0] = queryStmt;
@@ -2884,8 +2779,6 @@ class DispatcherTest {
                     createdStatement[0] = followupStmt.proxy();
                     yield next;
                 }
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
 
@@ -3998,12 +3891,6 @@ class DispatcherTest {
                     callback.run();
                     return null;
                 }
-                if (method.getName().equals("unwrap")) {
-                    return null;
-                }
-                if (method.getName().equals("isWrapperFor")) {
-                    return false;
-                }
                 throw new UnsupportedOperationException(method.getName());
             });
     }
@@ -4014,12 +3901,6 @@ class DispatcherTest {
                     callback.accept((Boolean) args[0]);
                     return null;
                 }
-                if (method.getName().equals("unwrap")) {
-                    return null;
-                }
-                if (method.getName().equals("isWrapperFor")) {
-                    return false;
-                }
                 throw new UnsupportedOperationException(method.getName());
             });
     }
@@ -4029,8 +3910,6 @@ class DispatcherTest {
                 case "isValid"         -> true;
                 case "createStatement" -> stmt.proxy();
                 case "getMetaData" -> new OracleMetadataRecorder().connection().getMetaData();
-                case "unwrap"          -> null;
-                case "isWrapperFor"    -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
     }
@@ -4040,8 +3919,6 @@ class DispatcherTest {
                 case "getSchemas" -> resultSet(List.of("TABLE_SCHEM"), schemas.stream()
                     .map(schema -> List.<Object>of(schema))
                     .toList());
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
         return connectionWithMetadata(meta);
@@ -4060,8 +3937,6 @@ class DispatcherTest {
                     }
                     yield delegate.getMetaData();
                 }
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
     }
@@ -4076,8 +3951,6 @@ class DispatcherTest {
                         .map(schema -> List.<Object>of(schema))
                         .toList());
                 }
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
         return connectionWithMetadata(meta);
@@ -4098,8 +3971,6 @@ class DispatcherTest {
                     }
                     yield resultSet(List.of("TABLE_SCHEM"), List.of(List.of("APP")));
                 }
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
         return connectionWithMetadata(meta);
@@ -4108,8 +3979,6 @@ class DispatcherTest {
     private static Connection oracleSchemaConnection(List<String> executedSql) {
         DatabaseMetaData meta = proxy(DatabaseMetaData.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "getDatabaseProductName" -> "Oracle";
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
         Statement stmt = proxy(Statement.class, (_proxy, method, args) -> switch (method.getName()) {
@@ -4118,15 +3987,11 @@ class DispatcherTest {
                     yield true;
                 }
                 case "close" -> null;
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
         return proxy(Connection.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "getMetaData" -> meta;
                 case "createStatement" -> stmt;
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
     }
@@ -4134,22 +3999,16 @@ class DispatcherTest {
     private static Connection failingOracleSchemaConnection(String token) {
         DatabaseMetaData meta = proxy(DatabaseMetaData.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "getDatabaseProductName" -> "Oracle";
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
         Statement stmt = proxy(Statement.class, (_proxy, method, args) -> switch (method.getName()) {
                 case "execute" -> throw new SQLException("schema-switch-" + token);
                 case "close" -> null;
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
         return proxy(Connection.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "getMetaData" -> meta;
                 case "createStatement" -> stmt;
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
     }
@@ -4181,8 +4040,6 @@ class DispatcherTest {
                 }
                 case "wasNull" -> lastValue[0] == null;
                 case "close" -> null;
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
     }
@@ -4502,8 +4359,6 @@ class DispatcherTest {
                         closed = true;
                         yield null;
                     }
-                    case "unwrap" -> null;
-                    case "isWrapperFor" -> false;
                     default -> throw new UnsupportedOperationException(method.getName());
                 });
         }
@@ -4526,15 +4381,11 @@ class DispatcherTest {
             DatabaseMetaData meta = proxy(DatabaseMetaData.class, (_proxy, method, _args) -> switch (method.getName()) {
                     case "getDatabaseProductName" -> "Oracle";
                     case "getUserName" -> "zjsy";
-                    case "unwrap" -> null;
-                    case "isWrapperFor" -> false;
                     default -> throw new UnsupportedOperationException(method.getName());
                 });
             return proxy(Connection.class, (_proxy, method, _args) -> switch (method.getName()) {
                     case "getMetaData" -> meta;
                     case "prepareStatement" -> preparedStatement((String) _args[0]);
-                    case "unwrap" -> null;
-                    case "isWrapperFor" -> false;
                     default -> throw new UnsupportedOperationException(method.getName());
                 });
         }
@@ -4569,8 +4420,6 @@ class DispatcherTest {
                         yield resultSet();
                     }
                     case "close" -> null;
-                    case "unwrap" -> null;
-                    case "isWrapperFor" -> false;
                     default -> throw new UnsupportedOperationException(method.getName());
                 });
         }
@@ -4606,8 +4455,6 @@ class DispatcherTest {
                             case "getMetaData" -> resultSetMetaData(columnLabels);
                             case "setFetchSize" -> null;
                             case "close" -> null;
-                            case "unwrap" -> null;
-                            case "isWrapperFor" -> false;
                             default -> throw new UnsupportedOperationException(method.getName());
                         };
                     }
@@ -4619,8 +4466,6 @@ class DispatcherTest {
                     case "getColumnCount" -> columnLabels.size();
                     case "getColumnLabel" -> columnLabels.get(((Integer) args[0]) - 1);
                     case "getColumnTypeName" -> "VARCHAR";
-                    case "unwrap" -> null;
-                    case "isWrapperFor" -> false;
                     default -> throw new UnsupportedOperationException(method.getName());
                 });
         }
@@ -4711,10 +4556,7 @@ class DispatcherTest {
                         lastCatalog = (String) args[0];
                         lastSchema = (String) args[1];
                         lastPattern = (String) args[2];
-                        yield metadataResultSet(
-                            List.of("TABLE_NAME", "TABLE_TYPE", "TABLE_SCHEM", "TABLE_CAT", "REMARKS"),
-                            tableRows
-                        );
+                        yield metadataResultSet(tableRows);
                     }
                     case "getColumns" -> {
                         lastMethod = "getColumns";
@@ -4722,60 +4564,29 @@ class DispatcherTest {
                         lastSchema = (String) args[1];
                         lastTable = (String) args[2];
                         lastPattern = (String) args[3];
-                        yield metadataResultSet(
-                            List.of("COLUMN_NAME", "TYPE_NAME", "NULLABLE", "ORDINAL_POSITION",
-                                    "COLUMN_DEF", "TABLE_CAT", "TABLE_SCHEM"),
-                            columnRows
-                        );
+                        yield metadataResultSet(columnRows);
                     }
-                    case "unwrap" -> null;
-                    case "isWrapperFor" -> false;
                     default -> throw new UnsupportedOperationException(method.getName());
                 });
             return proxy(Connection.class, (_proxy, method, _args) -> switch (method.getName()) {
                     case "getMetaData" -> meta;
-                    case "unwrap" -> null;
-                    case "isWrapperFor" -> false;
                     default -> throw new UnsupportedOperationException(method.getName());
                 });
         }
 
-        private ResultSet metadataResultSet(List<String> columns, List<Map<String, Object>> rows) {
+        private ResultSet metadataResultSet(List<Map<String, Object>> rows) {
             final int[] index = {-1};
-            final Object[] lastValue = {null};
             return proxy(ResultSet.class, (_proxy, method, args) -> switch (method.getName()) {
                     case "next" -> ++index[0] < rows.size();
                     case "getString" -> {
                         Object value = rows.get(index[0]).get((String) args[0]);
-                        lastValue[0] = value;
                         yield value == null ? null : value.toString();
                     }
                     case "getInt" -> {
                         Object value = rows.get(index[0]).get((String) args[0]);
-                        lastValue[0] = value;
                         yield value == null ? 0 : ((Number) value).intValue();
                     }
-                    case "getObject" -> {
-                        Object value = rows.get(index[0]).get((String) args[0]);
-                        lastValue[0] = value;
-                        yield value;
-                    }
-                    case "wasNull" -> lastValue[0] == null;
-                    case "getMetaData" -> resultSetMetaData(columns);
                     case "close" -> null;
-                    case "unwrap" -> null;
-                    case "isWrapperFor" -> false;
-                    default -> throw new UnsupportedOperationException(method.getName());
-                });
-        }
-
-        private ResultSetMetaData resultSetMetaData(List<String> columns) {
-            return proxy(ResultSetMetaData.class, (_proxy, method, args) -> switch (method.getName()) {
-                    case "getColumnCount" -> columns.size();
-                    case "getColumnLabel" -> columns.get(((Integer) args[0]) - 1);
-                    case "getColumnTypeName" -> "VARCHAR";
-                    case "unwrap" -> null;
-                    case "isWrapperFor" -> false;
                     default -> throw new UnsupportedOperationException(method.getName());
                 });
         }

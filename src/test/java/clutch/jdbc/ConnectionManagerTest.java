@@ -981,8 +981,6 @@ class ConnectionManagerTest {
                         closedCount++;
                         yield null;
                     }
-                    case "unwrap" -> null;
-                    case "isWrapperFor" -> false;
                     default -> throw new UnsupportedOperationException(method.getName());
                 });
         }
@@ -991,8 +989,6 @@ class ConnectionManagerTest {
             return proxy(DatabaseMetaData.class, (_proxy, method, _args) -> switch (method.getName()) {
                     case "getDatabaseProductName" -> productName;
                     case "supportsSavepoints" -> savepointsSupported;
-                    case "unwrap" -> null;
-                    case "isWrapperFor" -> false;
                     default -> throw new UnsupportedOperationException(method.getName());
                 });
         }

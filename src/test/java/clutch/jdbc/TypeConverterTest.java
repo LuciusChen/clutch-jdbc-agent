@@ -104,8 +104,6 @@ class TypeConverterTest {
                 case "length" -> 32L;
                 case "getSubString" -> throw new SQLException("clob preview failed");
                 case "free" -> null;
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
 
@@ -121,8 +119,6 @@ class TypeConverterTest {
                 case "length" -> 12L;
                 case "getBytes" -> throw new SQLException("blob read failed");
                 case "free" -> null;
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
 
@@ -248,8 +244,6 @@ class TypeConverterTest {
         ResultSet rs = proxy(ResultSet.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "getObject" -> null;
                 case "wasNull" -> true;
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
         assertNull(TypeConverter.convert(rs, 1));
@@ -261,8 +255,6 @@ class TypeConverterTest {
         Blob blob = proxy(Blob.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "length" -> largeSize;
                 case "getBytes" -> throw new AssertionError("large locator should stay unread");
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
 
@@ -311,8 +303,6 @@ class TypeConverterTest {
                 case "getObject" -> exotic;
                 case "wasNull" -> false;
                 case "getString" -> "getString-result";
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
         assertEquals("getString-result", TypeConverter.convert(rs, 1));
@@ -324,8 +314,6 @@ class TypeConverterTest {
                 case "getObject" -> "text-value";
                 case "wasNull" -> false;
                 case "getString" -> throw new AssertionError("string value was read twice");
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
 
@@ -374,8 +362,6 @@ class TypeConverterTest {
                 case "getObject" -> value;
                 case "wasNull" -> false;
                 case "getString" -> value == null ? null : value.toString();
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
     }

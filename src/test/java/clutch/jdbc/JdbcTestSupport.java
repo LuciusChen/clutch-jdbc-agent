@@ -53,8 +53,6 @@ public final class JdbcTestSupport {
             case "getColumnCount" -> 1;
             case "getColumnLabel", "getColumnName" -> name;
             case "getColumnTypeName" -> type;
-            case "unwrap" -> null;
-            case "isWrapperFor" -> false;
             default -> throw new UnsupportedOperationException(method.getName());
         });
     }

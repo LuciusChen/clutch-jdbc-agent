@@ -160,8 +160,6 @@ class CursorManagerTest {
     private static Statement mockStatement() {
         return proxy(Statement.class, (_proxy, method, _args) -> switch (method.getName()) {
                 case "close" -> null;
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
     }
@@ -172,8 +170,6 @@ class CursorManagerTest {
                     closes.incrementAndGet();
                     yield null;
                 }
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
     }
@@ -215,8 +211,6 @@ class CursorManagerTest {
                     closes.incrementAndGet();
                     yield null;
                 }
-                case "unwrap" -> null;
-                case "isWrapperFor" -> false;
                 default -> throw new UnsupportedOperationException(method.getName());
             });
     }
